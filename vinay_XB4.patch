@@ -1,0 +1,880 @@
+==========================================================================================================================
+ vinay_XB4.patch  -  TeamXB4 v25  ->  vinay_XB4 (v26.1: curved obstacle avoidance + narrow gaps, from cas_box_v3/prakash_v3)
+ Date 2026-12-10. Apply in the project folder:  patch -p1 < vinay_XB4.patch   (or: git apply vinay_XB4.patch)
+ Undo:  patch -p1 -R < vinay_XB4.patch.   This header is ignored by patch / git apply.
+ Every changed line in the code is also marked  [v26 CA].   Switch: V26_CURVE_AVOID 0 = v25 exactly; page: ca=0.
+ Line numbers = in the NEW files (the "@@" lines of each change are 3 lines earlier: context). "- " lines below = v25, "+ " lines = new.
+==========================================================================================================================
+
+ NEW FILES
+ ---------
+ src/CurveAvoid.h            the curved avoidance itself (pure geometry on the LiDAR scan, no Arduino calls):
+                               setScan()  scan -> points, neighbours < 0.30 m joined (no holes in walls)
+                               strip()    free length of a lane in a direction (narrow-gap lanes: ~1 deg far tolerance)
+                               side() / beside()   room beside the body (beside: across the ROUTE direction)
+                               plan()     the decision every 0.1 s: 35 cm curve -> middle of a gap -> 5 cm curve ->
+                                          give up (v25 rules); sticky side; walking-towards check; back to the route
+                               centre()   middle of the nearest REACHABLE gap
+ tools/ca_test/ca_test.cpp   PC test (15 scenes x 5 conditions, 73/75 as expected)
+ docs/V26_CURVE_AVOID.md     notes for the team, field-test list
+
+ src/RouteMission.h
+ ------------------
+ line  64  switches                        + #define V26_CURVE_AVOID 1
+ line 126  includes                        + #include "CurveAvoid.h"
+ line 210  public settings                 + caOn, caKeepM (0.35), caV (0.20), caSeaLoM/HiM (11/26 m), caRail (off)
+ line 405  private                         + _caStep(), _caZone(), _caPassOk(), the CurveAvoid object, its state
+                                             (_caDrv, _caWallLostAt, _caCos, _caBoost[2] turn gains, timers)
+
+ src/RouteMission.cpp
+ --------------------
+ line   66  begin()  /mis/set parser       + keys ca, cakeep, cav, casealo, caseahi, carail
+ line  258  _arcFree()  corner guard        ~ side margin 3 cm (was 8) only while threading a gap
+ line  868  _guard()                       + no HOLD while curving past something with the lane along the curve free
+                                             (_caPassOk); the 0.45 m stop and the corner guard still act
+ line 2499  NEW _caZone()                   where it may curve: leg 1 (1.5 m .. T1 window - 6 m), Open Sea 11-26 m,
+                                             leg 3, leg-4 walkway; never slope / ramp / pole / K / H / turns
+ line 2515  NEW _caPassOk()                 the hold rules look along the curve while curving
+ line 2526  NEW _caStep()                   plans at 10 Hz, drives the curve (both wheels forward, learned trim),
+                                             per-side turn gain for rover 7's weak left turn, logs EV_AVOID / _END
+ line 2632  noteOutput()  odometry          ~ while curving only the part along the route counts as leg distance
+ line 2984  update() case L1_FOLLOW        ~ "off the wall line -> turn parallel" (10 deg) waits while curving
+ line 3136  update() case L2_GO (Open Sea) ~ seahold HOLD: not while curving past it (_caPassOk)
+ line 3163  update() case L2_GO (Open Sea) ~ row PID: no integral while curving
+ line 3248  update() case L2_GO (Open Sea) + _caStep() before the heading hold  (HOOK 1)
+ line 3310  update() case L3/L4_FOLLOW     ~ "off the wall line" (18 deg) waits while curving
+ line 3345  update() case L3/L4_FOLLOW     ~ leg 3 wall end: the loss is dated back past a curve
+ line 3349  update() case L3/L4_FOLLOW     ~ T3 "left is open" check waits while curving
+ line 3578  _leg1()  wall fit              ~ a good fit clears the remembered loss
+ line 3601  _leg1()  crab estimate         ~ not sampled while curving
+ line 3615  _leg1()  wall fit              + wall missed while curving = not a gap / not a wall end (remembered)
+ line 3622  _leg1()  wall lost             ~ leg 1 B gap (_lostAt) dated back past a curve
+ line 3628  _leg1()  end                   + _caStep() before the heading hold  (HOOK 2: legs 1, 3, 4)
+ line 3664  _statusJson()                  + "ca":[mode, m ahead, bend deg, turn gain right, turn gain left]
+
+ src/main.cpp
+ ------------
+ line  87  setup()                         ~ page title "mission v26"
+
+ (+ = added, ~ = changed, unchanged otherwise. 11 v25 lines changed, all keep their original statement.)
+==========================================================================================================================
+
+diff -ruNp a/docs/V26_CURVE_AVOID.md b/docs/V26_CURVE_AVOID.md
+--- a/docs/V26_CURVE_AVOID.md	1970-01-01 00:00:00.000000000 +0000
++++ b/docs/V26_CURVE_AVOID.md	2026-12-09 23:33:42.010390800 +0000
+@@ -0,0 +1,62 @@
++# v26 box firmware (2026-12-10) = v25 + curved obstacle avoidance (CurveAvoid), v26.1 fixes
++
++**Not built for the ESP32 and not driven.** The ESP32 tools could not be downloaded where it was made. Build it with
++PlatformIO and note the flash use before flashing (v25: 94 %; v26 adds an estimated 4-6 kB code and ~3 kB RAM).
++The mission code was compile-checked on a PC with stand-in Arduino headers: 0 errors, the same warnings as v25.
++Everything new is marked `[v26 CA]`. `V26_CURVE_AVOID 0` builds v25 exactly; on the page `ca=0` switches it off.
++
++## What it does
++`src/CurveAvoid.h` (from cas_box_v3 / prakash_v3 RouteFollow "curve avoid"): while a leg drives and something is in
++the rover's own lane within 3 m, the rover curves round it **without stopping**:
++1. a heading with **35 cm** room (smallest bend first; the first side chosen stays - no left/right flip on a thin pole);
++2. else the **middle of a gap** just wider than the body (lanes every 2 cm, only lanes it can reach, not behind a wall;
++   at the gap it centres on the side distances measured across the route);
++3. else a heading with 5 cm room;
++4. nothing free, or the thing comes **towards** the rover (a walking person) -> it does nothing and the v25 rules act
++   as before (HOLD / wait for people, v12.2 bypass, recovery ladder).
++It keeps the 35 cm until the obstacle is beside-behind, then turns back to the leg heading.
++
++## Where (`_caZone`)
++Leg 1 from 1.5 m until 6 m before the T1 turn-structure window; Open Sea 11-26 m (the v13 measured bypass window);
++leg 3; leg-4 walkway (phases 0-1). Never on a slope, the ramp, at the Block I pole, K glass, H park, in turns.
++Railing corridor only with `carail=1` (not tested).
++
++## v26.1 fixes (problems a curve would cause in the exact-measurement route)
++| Problem | Fix |
++|---|---|
++| Curving away from the wall -> wall fit lost -> leg 3 "wall ended" (early T3), leg 1 "B gap" (T1 window shifts) | While curving a lost wall is not a loss; if it is still missing after the curve, the loss is dated back to where it was first missed. T3 "left open" check waits while curving. |
++| Open Sea window wider than the measured one | 11-26 m (was 9-28) |
++| Open Sea row PID integral grows during the detour -> overshoot after it | No integral while curving |
++| Leg distance counts the detour | Only the part along the route counts while curving |
++| Leg 1 structure sightings during a curve | Curves end 6 m before the turn window (as the v12.2 bypass) |
++| Rover 7 turns left ~3x weaker (log_048) | Per-side turn gain: asked to turn but the nose turns < 2 deg/s for 0.4 s -> +0.25 (max 2.0), kept for the run; on a tie it curves to the stronger side (right) |
++| LiDAR angle error (gap centre 2 m ahead moves 10 cm per 3 deg) | At the gap it centres on side distances (< 1 m away); far lanes get ~1 deg tolerance |
++| Hold rules (0.6 m / Open Sea 1.0 m) stop every pass: the cone sees what is beside the curve | While curving the lane ALONG THE CURVE decides; still a stop: < 0.45 m in the cone (except gap edges while threading), the swept-footprint corner guard (3 cm side margin in a gap) |
++| "Off the wall line -> turn parallel" rules fire during a curve | They wait while it curves |
++| Crab estimate from a curve | Not sampled while curving |
++
++## Settings (`/mis/set?...`)
++`ca=0/1`, `cakeep` (0.35 m), `cav` (0.20), `casealo` / `caseahi` (11 / 26 m), `carail` (0).
++Status JSON: `"ca":[mode, m ahead, bend deg, turn gain right, turn gain left]` (mode 0 off, 1 curving round,
++2 through a gap, 3 narrow, 4 back to the route, 5 passing). Log: EV_AVOID / EV_AVOID_END at start / end of a curve.
++
++## PC test (`tools/ca_test`: `g++ -O2 -std=c++17 -I../../src ca_test.cpp -o ca_test && ./ca_test`)
++Skid-steer model, 90-bin LiDAR, 5 runs per scene (4 with noise), v25 hold rule and corner guard emulated.
++15 scenes x 5 conditions: rover 7 arcs, slow turning, Open Sea 1.0 m hold, **left turns 35 % as strong**,
++**LiDAR 3 deg off**. Result: **73 of 75 as expected**.
++- box / box off-centre / person at a wall / two boxes / thin pole: passed every run, mostly 25-40 cm away
++  (thin pole with slow turning: 16 cm);
++- empty corridors 0.8 / 1.1 m: never an avoid start (walls are not obstacles);
++- 45 cm gap: passed every run in all 5 conditions; 40 cm gap: every run at 0.6 m hold, also with weak left turns;
++- 30 cm gap, wall across, a person walking towards the rover: no curve, stopped (v25 rules);
++- NOT passed: 40 cm gap with the 1.0 m hold (1/5 - leg 4 / Open Sea) and 40 cm gap with the LiDAR 3 deg off (0/5).
++The full mission (wall follower, Open Sea references, recovery) is NOT in this test.
++
++## First field tests (hand on STOP)
++1. `ca=0`: must behave exactly as v25.
++2. Leg 3 or the B wall: a 0.5 m box on the line 4 m ahead -> curve round without a stop, back to the wall line,
++   **T3 / T1 still at the right place**.
++3. A box on the left of the line (checks the weak left turn; watch the gains in `"ca"`).
++4. A person standing on the line; then a person walking towards the rover (it must stop, not curve).
++5. 45 cm gap (box next to a wall), then 40 cm.
++6. Open Sea: a box at ~15 m; the rover must come back to its row distance without swinging across.
+diff -ruNp a/src/CurveAvoid.h b/src/CurveAvoid.h
+--- a/src/CurveAvoid.h	1970-01-01 00:00:00.000000000 +0000
++++ b/src/CurveAvoid.h	2026-12-09 23:33:42.013230622 +0000
+@@ -0,0 +1,275 @@
++#pragma once
++// =============================================================================================
++//  CurveAvoid.h - [v26 CA] smooth curved obstacle avoidance + narrow gaps, ported from the cas_box_v3 / prakash_v3
++//  RouteFollow "curve avoid" (v6 gap steering, 19.-20.11.2026: lanes, gap centre, reachable lanes, side guard).
++//
++//  WHAT IT DOES: while a leg drives, something in the rover's own lane within caNeedM -> it curves round it without
++//  stopping: first a heading with caKeepM (35 cm) room on both sides, else (narrow) the MIDDLE of a gap that is just
++//  wider than the body, else a heading with only caMarginM room. Passed -> back to the leg's heading. Nothing free ->
++//  it gives up and the mission's own rules (HOLD, v12.2 bypass, recovery ladder) take over as before.
++//
++//  It only PLANS (pure geometry on the 90-bin LiDAR scan, no Arduino calls): RouteMission decides where it may act
++//  (zones), drives the arc (both wheels forward) and keeps every safety rule. Host-testable (tools: ca_test.cpp).
++//  Scan convention (Sensors): bin i = (i*4+2) deg CLOCKWISE from the nose, cm, 0 = no echo. Here x ahead, y LEFT,
++//  angles + = left.
++// =============================================================================================
++#include <math.h>
++#include <stdint.h>
++
++class CurveAvoid {
++public:
++  // ---- settings (RouteMission copies its page settings in; defaults = the values tested on the host)
++  float halfW = 0.13f;       // rover half width (footprint 0.30 x 0.26 m)
++  float noseM = 0.15f;       // LiDAR -> front bumper
++  float rearM = 0.15f;       // LiDAR -> rear bumper
++  float keepM = 0.35f;       // wanted side room when passing (user: 35 cm)
++  float marginM = 0.05f;     // smallest side room (own lane test, narrow headings)
++  float lookM = 3.5f;        // how far ahead it looks
++  float needM = 3.0f;        // own lane free this far = nothing to do (rover 7 turns slowly: start early)
++  float startMinM = 0.45f;   // closer than this when first seen: too late for a curve (the guard stops)
++  float pastM = 0.8f;        // a way round must stay free this far past the obstacle
++  float wideMaxDeg = 35.0f;  // wide (35 cm) headings searched up to this far off the leg heading
++  float maxDevDeg = 50.0f;   // narrow headings up to this far
++  float laneMaxM = 1.0f;     // narrow-gap lanes: sideways search range
++  float laneStepM = 0.02f;
++  float laneHalfAdd = 0.015f;  // lane = body + this each side
++  float reachM = 0.30f;      // a lane counts only if no lane on the way to it ends closer than this (not behind a wall)
++  float laneLookMinM = 0.8f; // lane steering look-ahead: 0.6 x the distance, at least this (host test: 1.0 reached the gap centre too late)
++  float rollMaxDeg = 22.0f;  // largest bend command relative to the leg heading
++  float sideLimM = 0.06f;    // side guard: do not steer towards a side closer than this
++  float backFreeM = 1.5f;    // passed: the leg heading must be free this far before turning back to it
++  float doneDeg = 6.0f;      // back within this of the leg heading = finished
++  float passSideM = 0.25f;   // turning back only when the obstacle side is this far from the body (or passed) ...
++  uint32_t parallelMs = 2000;   // ... or after this long parallel with the own lane free (a wall on that side)
++  uint32_t coolMs = 2000;    // after "nothing free": no new start for this long (the mission's rules act)
++  uint32_t restartMs = 1000; // after a finished pass: no new start for this long (no start/stop flicker)
++  float gapSideM = 0.30f;    // at / in a gap (both sides, rear bumper .. 1 m ahead, closer than this): centre on these SIDE distances -
++  float gapSideK = 60.0f;    //   deg per m of (left - right) room, max gapSideMaxDeg. Short ranges: a LiDAR angle error
++  float gapSideMaxDeg = 8.0f;//   of 3 deg moves a lane centre 2 m ahead by 10 cm, the side distances by < 1 cm
++  float approachMs = 0.40f;  // the obstacle comes closer faster than own speed + this (m/s) for 3 checks = it MOVES towards
++  uint32_t movedCoolMs = 3000;   // the rover: no curve (v25 waits for people), no new start for this long
++  float laneTaper = 0.02f;   // lanes: the allowed side room shrinks by this per m beyond 0.5 m ahead (~1 deg): a few deg of
++                             // LiDAR angle error make a long wall look converging far ahead; close up the test is exact
++  int8_t strongSide = -1;    // tie (room within tieM): curve to this side first (-1 right: rover 7 turns right 3x stronger,
++  float tieM = 0.3f;         // the mission sets it from the learned turn gains)
++
++  enum Mode : uint8_t { OFF = 0, WIDE, LANE, NARROW, BACK, HOLDDIR };
++
++  // ---- scan input (call once per new scan)
++  void setScan(const uint16_t* cm, int n) {
++    _n = 0;
++    float lx = 0, ly = 0; bool lv = false; float fx = 0, fy = 0; bool fv = false;
++    for (int i = 0; i < n; i++) {
++      const uint16_t c = cm[i];
++      if (c < 15 || c > 600) { lv = false; continue; }
++      const float a = -(i * 4 + 2) * 0.0174533f, d = c / 100.0f;      // clockwise bins -> + = left
++      const float x = d * cosf(a), y = d * sinf(a);
++      if (lv) _join(lx, ly, x, y);
++      _add(x, y);
++      if (i == 0) { fx = x; fy = y; fv = true; }
++      lx = x; ly = y; lv = true;
++    }
++    if (lv && fv && n > 1 && cm[n - 1] >= 15) _join(lx, ly, fx, fy);   // wrap round (last bin -> first)
++  }
++
++  // free length (m, along the direction) of a strip of half width `half`, direction dirDeg off the nose (+ left),
++  // centre line shifted offM to the left. Points from the rear bumper on (beside the rover counts).
++  float strip(float dirDeg, float half, float look, float offM = 0.0f, float taper = 0.0f) const {
++    const float a = dirDeg * 0.0174533f, c = cosf(a), s = sinf(a);
++    float b = look;
++    for (int i = 0; i < _n; i++) {
++      const float u = _x[i] * c + _y[i] * s, v = -_x[i] * s + _y[i] * c - offM;
++      const float h = taper > 0 && u > 0.5f ? fmaxf(halfW * 0.8f, half - taper * (u - 0.5f)) : half;
++      if (u < -rearM || fabsf(v) >= h) continue;
++      const float f = u < noseM ? 0.0f : u - noseM;                    // measured from the front bumper
++      if (f < b) b = f;
++    }
++    return b;
++  }
++
++  // room (m) between the body side and the nearest point beside it (rear bumper .. nose + 0.2 m); side +1 left
++  float side(int8_t sd) const {
++    float b = 9.0f;
++    for (int i = 0; i < _n; i++) {
++      if (_x[i] < -rearM || _x[i] > noseM + 0.2f) continue;
++      const float y = _y[i] * sd;
++      if (y > 0) { const float g = y - halfW; if (g < b) b = g; }
++    }
++    return b;
++  }
++
++  // room (m) on side sd from the body to the nearest point from the rear bumper to 1 m ahead of the nose: the obstacle
++  // that was passed must be beside-BEHIND before the rover turns back towards its side
++  // dirDeg: measured across this direction (the route), not across the nose - angled 6 deg, a wall 1 m ahead looks 10 cm
++  // closer across the nose (host test: the rover reached a 40 cm gap 6 cm off-centre)
++  float beside(int8_t sd, float dirDeg = 0.0f) const {
++    const float a = dirDeg * 0.0174533f, c = cosf(a), s = sinf(a);
++    float b = 9.0f;
++    for (int i = 0; i < _n; i++) {
++      const float u = _x[i] * c + _y[i] * s, v = -_x[i] * s + _y[i] * c;
++      if (u < -rearM || u > noseM + 1.0f) continue;
++      const float y = v * sd;
++      if (y > 0) { const float g = y - halfW; if (g < b) b = g; }
++    }
++    return b;
++  }
++
++  // ---- the plan. legTgtDeg = the heading the leg wants (absolute), yawDeg now, frontWallAcross = the mission says the
++  // thing ahead is a wall across the route (end wall / leg end: its own rules). Returns true while it steers; outAbs =
++  // the heading to curve to. why() names the decision.
++  bool plan(float legTgtDeg, float yawDeg, bool frontWallAcross, uint32_t nowMs, float& outAbs, float ownMs = 0.2f) {
++    const float half1 = halfW + marginM, half2 = halfW + keepM;
++    if (_mode == OFF) {
++      if (_blockMs && nowMs - _blockStart < _blockMs) return false;
++      _blockMs = 0;
++      const float want = _wrap(legTgtDeg - yawDeg);
++      if (fabsf(want) > 30.0f) return false;                          // the leg itself is turning
++      const float f = strip(want, half1, lookM);
++      if (f >= needM || f < startMinM || frontWallAcross) return false;
++      _ref = legTgtDeg; _mode = WIDE; _pref = 0; _nearM = f; _starts++; _parSince = 0; _wide = false; _thread = false;
++      _apMs = nowMs; _apNear = f; _apN = 0; _flipN = 0;
++    }
++    const float want = _wrap(_ref - yawDeg);
++    // a pass that found the full 35 cm keeps them: the own lane counts as free only with keepM (not just marginM)
++    const float fNear = strip(want, _wide ? half2 : half1, lookM);
++    _nearM = fNear;
++    float out = want;   // _thread stays set once a gap was threaded, until this pass ends (corner guard margin)
++    if (fNear < needM) {
++      // something walking TOWARDS the rover (its distance drops faster than the rover drives): not a thing to curve
++      // round - the mission's people rule (stop and wait) decides
++      if (nowMs - _apMs >= 500) {
++        const float dt = (nowMs - _apMs) / 1000.0f, closing = (_apNear - fNear) / dt;
++        _apN = closing > ownMs + approachMs ? _apN + 1 : 0;
++        _apMs = nowMs; _apNear = fNear;
++        if (_apN >= 3) { _mode = OFF; _gaveUp++; _lastGave = true; _moved++; _blockStart = nowMs; _blockMs = movedCoolMs; return false; }
++      }
++      const float past = fminf(lookM, fNear + pastM);
++      bool found = false;
++      if (_pref == 0) {                                               // the side with more room; a tie -> the strong side
++        const float rl = strip(want + 30.0f, half2, lookM), rr = strip(want - 30.0f, half2, lookM);
++        _pref = fabsf(rl - rr) < tieM ? strongSide : (rl > rr ? 1 : -1);
++      }
++      // 1 WIDE: the full 35 cm, smallest bend first. The side chosen first STAYS: the other side only after the chosen
++      // one was blocked in 3 plans in a row (a thin pole flickers between the 4-deg beams: left/right flip-flop)
++      for (int j = 0; j < 2 && !found; j++) {
++        const int8_t sg = j == 0 ? _pref : (int8_t)-_pref;
++        for (int k = 1; k * 4.0f <= wideMaxDeg && !found; k++) {
++          const float d = want + sg * 4.0f * k;
++          if (strip(d, half2, past) >= past - 0.01f) {
++            if (sg != _pref && ++_flipN < 3) break;                   // the other side: not yet
++            out = want + sg * 4.0f * (k + 1); found = true; _mode = WIDE; _wide = true;   // one step more: the rover turns late
++            if (sg == _pref) _flipN = 0; else { _pref = sg; _flipN = 0; }
++          }
++        }
++      }
++      if (!found && _wide && _flipN > 0 && _flipN < 3) { out = want + _pref * 4.0f * 2; found = true; _mode = WIDE; }   // hold the side meanwhile
++      // 2 LANE: the middle of a gap just wider than the body (reachable, not behind a wall)
++      float lo = 0;
++      if (!found && centre(want, past, lo)) {
++        const float dist = fmaxf(0.6f * fNear, laneLookMinM);
++        out = want + _clamp(atan2f(lo, dist) * 57.2958f, -rollMaxDeg, rollMaxDeg);
++        found = true; _mode = LANE; _thread = true; _lo = lo; _wide = false;
++        const float sl = beside(1, want), sr = beside(-1, want);
++        if (sl < gapSideM && sr < gapSideM) out = want + _clamp(gapSideK * (sl - sr), -gapSideMaxDeg, gapSideMaxDeg);   // at the gap: side distances
++      }
++      // 3 NARROW heading (only marginM room)
++      for (int k = 1; k * 4.0f <= maxDevDeg && !found; k++)
++        for (int j = 0; j < 2 && !found; j++) {
++          const int8_t sg = j == 0 ? _pref : (int8_t)-_pref;
++          const float d = want + sg * 4.0f * k;
++          if (strip(d, half1, past) >= past - 0.01f) { out = d; found = true; _mode = NARROW; _thread = true; _wide = false; }
++        }
++      if (!found) { _mode = OFF; _gaveUp++; _lastGave = true; _blockStart = nowMs; _blockMs = coolMs; return false; }   // nothing free: the mission's rules
++    } else {
++      // own lane free: keep the route direction (parallel) until the obstacle is beside-behind (its side >= passSideM)
++      // or parallelMs passed (that side is a wall), then back to the leg heading once that way is free
++      if (!_parSince) _parSince = nowMs ? nowMs : 1;
++      const bool passed = _pref == 0 || beside((int8_t)-_pref, want) >= passSideM || nowMs - _parSince >= parallelMs;
++      const float back = _wrap(legTgtDeg - yawDeg);
++      if (passed && strip(back, half1, backFreeM) >= backFreeM - 0.01f && side(1) > 0.10f && side(-1) > 0.10f) {
++        if (fabsf(back) < doneDeg) { _mode = OFF; _ends++; _lastGave = false; _blockStart = nowMs; _blockMs = restartMs; return false; }
++        out = _clamp(back, want - 15.0f, want + 15.0f); _mode = BACK;
++      } else { out = want; _mode = HOLDDIR; }
++    }
++    if (fNear < needM) _parSince = 0;
++    out = _clamp(out, want - rollMaxDeg - 30.0f, want + rollMaxDeg + 30.0f);
++    // side guard: never towards a side that is already close (a gentle 3 deg is allowed: centring in a tight gap)
++    const float cl = side(1), cr = side(-1);
++    if (out > 0 && cl < sideLimM) out = cl < 0.02f ? -8.0f : fminf(out, 3.0f);
++    else if (out < 0 && cr < sideLimM) out = cr < 0.02f ? 8.0f : fmaxf(out, -3.0f);
++    _out = out;
++    outAbs = _wrap(yawDeg + out);
++    return true;
++  }
++
++  // middle of the free gap nearest to the rover: lanes parallel to dirDeg every laneStepM, free (body + laneHalfAdd)
++  // up to `look`, REACHABLE (no lane between the rover and it ends within reachM / 0.8 x the room straight ahead)
++  bool centre(float dirDeg, float look, float& lo) const {
++    const int n = (int)(laneMaxM / laneStepM + 0.5f);
++    if (n > kLaneN) return false;
++    float len[2 * kLaneN + 1];
++    const float half = halfW + laneHalfAdd;
++    for (int i = -n; i <= n; i++) len[i + n] = strip(dirDeg, half, look, i * laneStepM, laneTaper);
++    const float reach = fminf(reachM, 0.8f * len[n]);
++    int hi = 0, lw = 0;
++    while (hi < n && len[hi + 1 + n] >= reach) hi++;
++    while (lw > -n && len[lw - 1 + n] >= reach) lw--;
++    float best = 1e9f; bool found = false; int run = -10000;
++    for (int i = lw; i <= hi + 1; i++) {
++      const bool fr = i <= hi && len[i + n] >= look - 0.01f;
++      if (fr && run == -10000) run = i;
++      if (!fr && run != -10000) {
++        const float c = (run + i - 1) * 0.5f * laneStepM;
++        float score = fabsf(c);
++        if (_pref != 0 && c * _pref < 0 && fabsf(c) > 0.04f) score += 0.5f;   // keep the side chosen first
++        if (score < best) { best = score; lo = c; found = true; }
++        run = -10000;
++      }
++    }
++    return found;
++  }
++
++  void reset() { _mode = OFF; _thread = false; _pref = 0; _wide = false; }
++  bool active() const { return _mode != OFF; }
++  bool threading() const { return _mode != OFF && _thread; }   // a narrow gap: the mission may relax its side margins
++  Mode mode() const { return _mode; }
++  float nearM() const { return _nearM; }
++  float outRel() const { return _out; }
++  float laneOff() const { return _lo; }
++  uint16_t starts() const { return _starts; }
++  uint16_t gaveUp() const { return _gaveUp; }
++  uint16_t ends() const { return _ends; }
++  bool lastGaveUp() const { return _lastGave; }
++  float ref() const { return _ref; }          // the route heading of the current pass
++  uint16_t moved() const { return _moved; }   // passes given up because the obstacle came towards the rover
++  static const char* modeText(Mode m) {
++    switch (m) { case WIDE: return "curving round"; case LANE: return "through the gap (centre)"; case NARROW: return "narrow pass";
++                 case BACK: return "passed - back to the route"; case HOLDDIR: return "passing it"; default: return "off"; }
++  }
++
++private:
++  static constexpr int kMaxPts = 90 * 4;
++  static constexpr int kLaneN = 60;
++  float _x[kMaxPts], _y[kMaxPts];
++  int _n = 0;
++  Mode _mode = OFF;
++  bool _thread = false, _wide = false, _lastGave = false;
++  int8_t _pref = 0;
++  float _ref = 0, _nearM = 9, _out = 0, _lo = 0;
++  uint32_t _parSince = 0, _blockStart = 0, _blockMs = 0, _apMs = 0;
++  float _apNear = 9;
++  uint8_t _apN = 0, _flipN = 0;
++  uint16_t _moved = 0;
++  uint16_t _starts = 0, _gaveUp = 0, _ends = 0;
++
++  void _add(float x, float y) { if (_n < kMaxPts) { _x[_n] = x; _y[_n] = y; _n++; } }
++  // neighbouring bins closer than 0.30 m are one surface: 3 points between (4-deg bins leave 14 cm holes at 2 m and
++  // a lane "fitted" between two wall points - cas_box_v3 sim, 19.11.)
++  void _join(float x1, float y1, float x2, float y2) {
++    const float dx = x2 - x1, dy = y2 - y1;
++    if (dx * dx + dy * dy > 0.09f) return;
++    for (int j = 1; j <= 3; j++) _add(x1 + dx * j * 0.25f, y1 + dy * j * 0.25f);
++  }
++  static float _wrap(float a) { a = fmodf(a + 180.0f, 360.0f); if (a < 0) a += 360.0f; return a - 180.0f; }
++  static float _clamp(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
++};
+diff -ruNp a/src/RouteMission.cpp b/src/RouteMission.cpp
+--- a/src/RouteMission.cpp	2026-12-09 17:38:05.000000000 +0000
++++ b/src/RouteMission.cpp	2026-12-09 23:33:42.011943646 +0000
+@@ -63,6 +63,8 @@ bool RouteMission::begin(AsyncWebServer*
+     if (q->hasParam("l4")) leg4 = q->getParam("l4")->value() == "1";
+ #if CAS_FULL_DASH   // [v20_A12] flash: URL-only tuning keys (never sent by the page), see A12/REPORT.md
+     f("avoidt", avoidS, 3.0f, 60.0f); f("seahold", seaHoldM, 0.6f, 1.5f); f("avlo", avLoM, 0.0f, 40.0f); if (q->hasParam("ih")) ihAuto = q->getParam("ih")->value() == "1"; f("ihpitch", ihPitchAbort, 1.0f, 6.0f); if (q->hasParam("anchor")) headAnchor = q->getParam("anchor")->value() == "1"; if (q->hasParam("rtol")) LineRef::rangeTol = q->getParam("rtol")->value() == "1"; if (q->hasParam("blend")) blendTurn = q->getParam("blend")->value() == "1"; f("avhi", avHiM, 0.0f, 60.0f); if (q->hasParam("avoid")) avoidOn = q->getParam("avoid")->value() == "1";   // v12.2
++    if (q->hasParam("ca")) caOn = q->getParam("ca")->value() == "1"; f("cakeep", caKeepM, 0.15f, 0.60f); f("cav", caV, 0.12f, 0.30f);   // [v26 CA]
++    f("casealo", caSeaLoM, 0.0f, 40.0f); f("caseahi", caSeaHiM, 0.0f, 60.0f); if (q->hasParam("carail")) caRail = q->getParam("carail")->value() == "1";
+     f("x5wall", x5WallM, 1.9f, 3.5f); f("x5turn", x5TurnM, 2.5f, 4.5f); f("x6min", x6MinM, 1.0f, 3.5f); f("x6turn", x6TurnM, 1.5f, 3.5f);   // [Ghanshyam] v12.7
+     f("x7wall", x7WallM, 1.5f, 3.0f); f("x7stop", x7StopM, 0.5f, 2.0f); f("x7max", x7MaxM, 3.0f, 15.0f); if (q->hasParam("ext")) extOn = q->getParam("ext")->value() == "1";
+     f("rtrate", rollRate, 5.0f, 40.0f); f("rtout", rollOut, 0.25f, 0.50f); f("rtin", rollIn, -0.30f, 0.20f); f("rtstart", rollStartM, 1.8f, 3.5f); f("rtstall", rollStallS, 1.0f, 6.0f);   // [Ghanshyam] v12.6
+@@ -253,7 +255,7 @@ bool RouteMission::_arcFree(const Sensor
+     const float a = (i * 4 + 2) * DEG_TO_RAD, x = cm / 100.0f * cosf(a), y = -cm / 100.0f * sinf(a);   // bins clockwise -> y left
+     for (int j = 0; j < 6; j++) {
+       const float dx = x - px[j], dy = y - py[j], u = dx * pc[j] + dy * ps[j], v = -dx * ps[j] + dy * pc[j];
+-      if (fabsf(u) < 0.23f && fabsf(v) < 0.21f) return false;
++      if (fabsf(u) < 0.23f && fabsf(v) < ((_caDrv && _ca.threading()) ? 0.16f : 0.21f)) return false;   // [v26 CA] gap: 3 cm side margin
+     }
+   }
+   return true;
+@@ -862,6 +864,9 @@ bool RouteMission::_frontIsWallLine(cons
+ 
+ // front guard for the wall-following legs: wall ahead -> realign parallel; anything else -> people rule (HOLD)
+ bool RouteMission::_guard(const Sensors& s, uint32_t now, bool& emergency) {
++#if V26_CURVE_AVOID
++  if (_caPassOk(s)) return false;                        // [v26 CA] curving past it: the lane along the curve is free
++#endif
+   const bool veryClose = _frontM < 0.45f || _corner(s);   // [v14.2] corner guard: whole footprint, not only the front cone
+   if (!veryClose && !_near(_leg == 4 ? fmaxf(holdM, 1.0f) : holdM, now)) return false;   // [v15] leg 4 (Block I pole): stop 1 m short
+   if (_frontIsWallLine(s) && now - _rlMs > 2000) {
+@@ -2486,6 +2491,94 @@ void RouteMission::_avoid(const Sensors&
+   }
+ }
+ 
++// ---------------------------------------------------------------------------------------------------------------
++// [v26 CA] CURVED AVOIDANCE. Zones: only where the route has no landmark / turn logic that an obstacle-curve would
++// disturb - leg 1 after the start area and before the T1 turn window, the Open Sea between the setts and the funnel,
++// leg 3 (left wall to T3), the leg-4 walkway (phases 0-1; the railing corridor only with carail=1, never on the
++// ramp, never in the Block I pole / K / H phases). Everything else: v25 unchanged.
++bool RouteMission::_caZone() const {
++  if (!caOn || _slope) return false;
++  switch (_st) {
++    case L1_FOLLOW: { float lo, hi; _structWin(lo, hi); return _dist > 1.5f && _dist < lo - 6.0f; }   // before the turn-structure sightings (as v12.2)
++    case L2_GO: return _dist2 >= caSeaLoM && _dist2 <= fminf(caSeaHiM, 0.85f * leg2ExpM);
++    case L3_FOLLOW: return true;
++    case L4_FOLLOW: return !_rhOn && !_pePh && !_hpPh && !_parkPh && !_a1Ph && !_poleFound &&
++                           (_l4Ph < 2 || (caRail && _l4Ph == 2 && !_rampSeen));
++    default: return false;
++  }
++}
++
++// While it curves, the +-16 deg front cone also sees what it is curving PAST (beside the curve, or the edges of a gap) -
++// the hold rules (holdM 0.6, seahold 1.0) would stop every pass. No hold while: the lane ALONG THE CURVE (body + 2 cm)
++// is free >= 0.30 m, the swept footprint is free (corner guard; 3 cm side margin in a gap) and nothing is in the cone
++// closer than 0.45 m (except the gap edges while threading). Everything else: the hold / emergency rules as before.
++bool RouteMission::_caPassOk(const Sensors& s) {
++  if (!_caDrv) return false;
++  if (_ca.threading()) { if (_ca.strip(_ca.outRel(), _ca.halfW, 0.6f) < 0.15f) return false; }   // gap: body width, 15 cm
++  else if (_ca.strip(_ca.outRel(), _ca.halfW + 0.02f, 1.0f) < 0.30f || _frontM < 0.45f) return false;
++  return !_corner(s);
++}
++
++// Plans at 10 Hz on the newest scan (CurveAvoid.h), drives the curve itself: both wheels forward, the arc law of the
++// v21 rolling heading arc (d = 0.02 x error, max 0.12 -> inner wheel >= 0.08), the learned trim of the heading hold.
++// The heading hold is restarted every tick meanwhile (its 12 deg failsafe is for straight driving) and takes over again
++// when the pass is done (CurveAvoid ends within 6 deg of the leg heading).
++bool RouteMission::_caStep(const Sensors& s, uint32_t now, float& l, float& r) {
++  if (!_caZone() || !s.lidarOk() || !s.imuOk()) {
++    if (_caDrv) { _caDrv = false; _ca.reset(); if (_log) _log->event(MissionLog::EV_AVOID_END); }
++    _caRateMs = 0;
++    return false;
++  }
++  const float yaw = s.yawNowDeg();
++  if (_caDrv && now - _caLastMs > 500) { _caDrv = false; _ca.reset(); }   // the leg was left meanwhile (HOLD, turn, pause): start fresh
++  _caLastMs = now;
++  if (now - _caPlanMs >= 100) {
++    _caPlanMs = now;
++    uint16_t sc[Sensors::kLidarPoints];
++    for (uint8_t i = 0; i < Sensors::kLidarPoints; i++) sc[i] = s.lidarCm(i);
++    _ca.keepM = caKeepM;
++    _ca.strongSide = _caBoost[1] > _caBoost[0] + 0.05f ? -1 : (_caBoost[0] > _caBoost[1] + 0.05f ? 1 : -1);   // tie: right (rover 7) unless left proved stronger
++    _ca.setScan(sc, Sensors::kLidarPoints);
++    const bool was = _ca.active();
++    const bool across = !was && _frontWall(s, fminf(_ca.lookM, _frontM + 0.3f));   // a wall across: the leg's own end rules
++    const bool on = _ca.plan(_tgt, yaw, across, now, _caOut, fminf(_cruise(), caV) * 1.03f);
++    if (on && !was) {
++      if (_log) _log->event(MissionLog::EV_AVOID);
++      Serial.printf("[mission] curve avoid: obstacle %.2f m ahead - %s\n", _ca.nearM(), CurveAvoid::modeText(_ca.mode()));
++    }
++    if (!on && was) {
++      if (_log) _log->event(MissionLog::EV_AVOID_END);
++      Serial.printf("[mission] curve avoid: %s\n", _ca.lastGaveUp() ? "no way round - the leg's own rules" : "passed - back on the leg heading");
++    }
++    _caDrv = on;
++    if (on) snprintf(_msg, sizeof(_msg), "curve avoid: %s (%.1f m)", CurveAvoid::modeText(_ca.mode()), _ca.nearM());
++  }
++  if (!_caDrv) return false;
++  const float e = wrap180(_caOut - yaw);
++  _caCos = cosf(wrap180(yaw - _ca.ref()) * DEG_TO_RAD);   // distance: only the part along the route (noteOutput)
++  // ROVER 7 TURNS LEFT WEAKLY (log_048: forward right -18 deg/s, left +6 deg/s at the same wheel difference). Per side
++  // a gain: asked to turn (> 6 deg error) but the nose turns < 2 deg/s that way for 0.4 s -> +0.25 (max 2.0). Kept for
++  // the run (a property of the rover), slowly back to 1 when the turns are easy.
++  const float dtR = _caRateMs ? (now - _caRateMs) / 1000.0f : 0.0f;
++  const float rate = (dtR > 0.005f && dtR < 0.3f) ? wrap180(yaw - _caYawPrev) / dtR : 0.0f;
++  _caYawPrev = yaw; _caRateMs = now;
++  const int sd = e > 0 ? 1 : 0;
++  if (fabsf(e) > 6.0f && rate * (e > 0 ? 1.0f : -1.0f) < 2.0f) {
++    if (!_caSlowMs) _caSlowMs = now ? now : 1;
++    if (now - _caSlowMs >= 400) { _caBoost[sd] = fminf(_caBoost[sd] + 0.25f, 2.0f); _caSlowMs = now ? now : 1; }
++  } else {
++    _caSlowMs = 0;
++    if (fabsf(e) < 3.0f && dtR > 0) _caBoost[sd] = fmaxf(1.0f, _caBoost[sd] - 0.01f * dtR);
++  }
++  const float dm = fminf(0.12f * _caBoost[sd], 0.17f);
++  const float d = clampf(0.02f * e * _caBoost[sd], -dm, dm);
++  const float v = fminf(_cruise(), caV), t = _ds.totalTrim();
++  l = fmaxf(v * (1.0f - t) - d, 0.06f);                 // both wheels forward (gearbox rule)
++  r = fmaxf(v * (1.0f + t) + d, 0.06f);
++  _ds.start(yaw, now); _ds.setTarget(_tgt);
++  return true;
++}
++
+ // [v21 C1] all wheels drive: a moving command keeps both wheels in the same direction, the inner one >= WHEEL_MIN and
+ // |l - r| <= WHEEL_DIFF * max(|l|, |r|). A standstill (both 0) stays. Opposite wheels (pivot) -> the tightest arc in the
+ // direction of the stronger wheel (forward on a tie; stop if that is forward into something < 0.35 m).
+@@ -2536,7 +2629,7 @@ void RouteMission::noteOutput(float l, f
+   if (_leg == 2 && _outV < 0 && odomConfirmed && dt > 0 && dt < 0.2f) _dist2 = fmaxf(0.0f, _dist2 + _outV * 1.03f * dt * cosf(wrap180(_prevYaw - _base) * DEG_TO_RAD));
+ #endif
+   if (_outV > 0 && odomConfirmed && dt > 0 && dt < 0.2f && !(_st == T1_TURN && _turnNo == 11 && _tk != TK_SHIFT)) {
+-    const float d = _outV * 1.03f * dt;
++    const float d = _outV * 1.03f * dt * (_caDrv ? _caCos : 1.0f);   // [v26 CA] curving: only the part along the route
+ #if V24_SIGNED_ODO
+     if (_leg == 2) _dist2 += _st == L2_GO ? d * cosf(wrap180(_prevYaw - _base) * DEG_TO_RAD) : d; else _dist += d;   // [v24] along the path only
+ #else
+@@ -2888,7 +2981,7 @@ void RouteMission::update(const Sensors&
+       }
+       // far off the wanted heading (hand-placed, wall bend, after a stop): stop and pivot parallel BEFORE the heading
+       // hold runs (v7: campus_6 leg 4 - the 12 deg failsafe fired 5 times because realign waited 3 s after Resume)
+-      if (fabsf(wrap180(_tgt - yaw)) > 10.0f && now - _rlMs > 1000) { _realign(s, _tgt, "off the wall line - turning parallel"); break; }
++      if (!_caDrv && fabsf(wrap180(_tgt - yaw)) > 10.0f && now - _rlMs > 1000) { _realign(s, _tgt, "off the wall line - turning parallel"); break; }   // [v26 CA] not while curving round
+       _leg1(s, l, r);
+       break;
+     case T1_TURN:
+@@ -3040,7 +3133,7 @@ void RouteMission::update(const Sensors&
+         else if (_endCnt > 0) _endCnt--;
+       }
+       if (_endCnt >= 6) { _endCnt = 0; _endWall(s); break; }
+-      if (!(V24_SEA_BOARD_SIDE && sideOnly) && _near(pastStore ? holdM * 0.6f : seaHoldM, now)) { _prev = L2_GO; if (_log) _log->event(MissionLog::EV_HOLD); _go(HOLD); break; }
++      if (!(V24_SEA_BOARD_SIDE && sideOnly) && !(V26_CURVE_AVOID && _caPassOk(s)) && _near(pastStore ? holdM * 0.6f : seaHoldM, now)) { _prev = L2_GO; if (_log) _log->event(MissionLog::EV_HOLD); _go(HOLD); break; }   // [v26 CA] no hold while curving past it
+       if (!V24_LM_CP && _dist2 > leg2MaxM) { if (_log) _log->event(MissionLog::EV_L2_MAX); if (_arTry(AR_L2_END, "Open Sea end landmark missing", s, now)) { l = r = 0; break; } _ask(END_ASK, "Maximum open-sea distance driven, no end wall seen."); break; }   // [v23.4] auto recovery
+       // REFERENCES (v6 corridor). First match wins:
+       //   4 LEFT ROW (trees/stakes/posts, 10-26 m, 4.5-8.5 m away): parallel + keep rowOffsetM -> heading AND side
+@@ -3067,7 +3160,7 @@ void RouteMission::update(const Sensors&
+             // direction kept after the row was the worst simulated failure). Cross-track PID on the distance:
+             const float e = off - rowOffsetM;                                 // + = too far from the row -> turn left
+             const float iMax = 4.0f / fmaxf(seaKi, 0.01f);
+-            _seaEi = clampf(_seaEi + e * 0.25f, -iMax, iMax);
++            if (!_caDrv) _seaEi = clampf(_seaEi + e * 0.25f, -iMax, iMax);   // [v26 CA] the detour is not a drift
+             const float eDot = -0.22f * sinf(wrap180(yaw - d) * DEG_TO_RAD);  // pointing left of the row -> closing in
+             type = 4; _refOff = off;
+             lat = clampf(seaKp * e + seaKi * _seaEi + seaKd * eDot, -8.0f, 8.0f);
+@@ -3151,6 +3244,9 @@ void RouteMission::update(const Sensors&
+         } else if (_ebOn && now - _aimSeenMs > 1000) _ebOff += clampf(0.0f - _ebOff, -0.5f, 0.5f);
+         else if (!_ebOn) _ebN = 0;
+       }
++#if V26_CURVE_AVOID
++      if (_caStep(s, now, l, r)) break;                  // [v26 CA] curving round something in the own lane
++#endif
+       _ds.setTarget(_tgt);
+       if (_ds.update(s.imuOk(), yaw, _cruise(), now, l, r) == DriveStraight::FAIL) { if (_log) _log->event(MissionLog::EV_FAILSAFE); l = r = 0; _realign(s, _tgt, "heading failsafe - turning back"); }
+       break;
+@@ -3211,7 +3307,7 @@ void RouteMission::update(const Sensors&
+ #else
+       if (_dist > leg3MaxM) { _finishRoute("maximum leg distance driven"); break; } // legacy v20 end retained only with autonomous recovery disabled
+ #endif
+-      if (!(l4 && _l4Ph >= 1) && fabsf(wrap180(_tgt - yaw)) > 18.0f && now - _rlMs > 1000) { _realign(s, _tgt, "off the wall line - turning parallel"); break; }   // v12: never a pivot on the leg-4 walkway (campus_11: 50 deg pivot at 29 m)
++      if (!_caDrv && !(l4 && _l4Ph >= 1) && fabsf(wrap180(_tgt - yaw)) > 18.0f && now - _rlMs > 1000) { _realign(s, _tgt, "off the wall line - turning parallel"); break; }   // [v26 CA] not while curving round. v12: never a pivot on the leg-4 walkway (campus_11: 50 deg pivot at 29 m)
+       _leg1(s, l, r);                               // left wall follower (leg 4 after the wall: _l4Walk)
+       if (_st != L3_FOLLOW && _st != L4_FOLLOW) break;   // failsafe pause inside
+       if (l4 && (_l4Ph == 1 || _corrAheadOn) && _gWaitOn) {   // [v17B] also on the corridor approach          // v10.3: step line close, not lined up with the ramp -> never enter
+@@ -3246,10 +3342,11 @@ void RouteMission::update(const Sensors&
+       }
+       if (_wallOk) { _l3Seen = true; _noWallFrom = -1; _t3OpenFrom = -1; }
+       else {
+-        if (_noWallFrom < 0) _noWallFrom = _dist;
++        if (_noWallFrom < 0) _noWallFrom = _caWallLostAt >= 0 ? _caWallLostAt : _dist;   // [v26 CA] dated back past a curve
++        _caWallLostAt = -1;
+         const bool ended0 = _l3Seen && _dist - _noWallFrom >= wallEndM, none = !_l3Seen && _dist >= 4.0f;
+         bool early = false;                          // [v20 A4] T3: the left is really open (no wall beside / ahead-left) -> turn now, no run-on
+-        if ((t3Sweep || t3Long) && !l4 && leg4 && _l3Seen && _t3LeftOpen(s)) { if (_t3OpenFrom < 0) _t3OpenFrom = _dist; early = _dist - _t3OpenFrom >= T3_OPEN_DEB; }
++        if ((t3Sweep || t3Long) && !l4 && leg4 && _l3Seen && !_caDrv && _t3LeftOpen(s)) { if (_t3OpenFrom < 0) _t3OpenFrom = _dist; early = _dist - _t3OpenFrom >= T3_OPEN_DEB; }   // [v26 CA] not while curving away from the wall
+         else _t3OpenFrom = -1;
+         const bool ended = ended0 || early;
+         if (l4 && (ended || none)) {                // v9: the wall after T3 ended -> walkway along the interlock
+@@ -3478,7 +3575,7 @@ void RouteMission::_leg1(const Sensors&
+         if (_log) _log->event(MissionLog::EV_GAP_ANCHOR);
+         snprintf(_msg, sizeof(_msg), "B gap ended at %.1f m: turn structure expected at %.1f m", _dist, _dist + 5.35f);
+       }
+-      _wallOk = true; _wallGoodMs = now; _wall = w;
++      _wallOk = true; _wallGoodMs = now; _wall = w; _caWallLostAt = -1;   // [v26 CA]
+       float dW = w.distM;                                     // distance used by the steering law
+       if (WALL_JUMPF && v23Drive()) {   // [v23.3] before the I pole = v20 (raw fit distance)                                       // [v21 C5] Prakash v4 _wallFilter: median of the last 5 accepted distances
+         if (_wyN <= 1) _wdN = _wdI = 0;                       // new wall segment (direction buffer was reset): start over
+@@ -3501,7 +3598,7 @@ void RouteMission::_leg1(const Sensors&
+         _tgt = wrap180(_wallDir + approach);
+       }
+       // CRAB: lateral drift towards / away from the wall vs the body angle, every 0.5 m over a 2 m window
+-      if (_dist >= _nextCrabM) {
++      if (_dist >= _nextCrabM && !_caDrv) {           // [v26 CA] not while curving round something (track != route)
+         _nextCrabM = _dist + 0.5f;
+         _cs[_cI] = _dist; _cd[_cI] = w.distM; _cb[_cI] = -w.angleDeg; _cI = (_cI + 1) % 10; if (_cN < 10) _cN++;
+         if (_cN >= 5) {
+@@ -3515,13 +3612,21 @@ void RouteMission::_leg1(const Sensors&
+           }
+         }
+       }
++    } else if (_wallOk && now - _wallGoodMs > 1000 && _caDrv) {
++      // [v26 CA] curving round something: the wall is out of the fit's +-35 deg view, not ended. Not a B gap (leg 1 T1
++      // window) and not "wall ended" (leg 3 -> T3). The distance where it was first missed is kept: if it is still
++      // missing when the curve has ended, the loss is dated back to there.
++      if (_caWallLostAt < 0) _caWallLostAt = _dist;
+     } else if (_wallOk && now - _wallGoodMs > 1000) {
+       _wallOk = false; _cN = 0; _acqN = 0; _jumpN = 0; _wyN = _wyI = 0; _drift1.newSegment();
+-      if (_leg == 1) _lostAt = _dist;                       // v9: start of a gap (same as the logged wall_lost)
++      if (_leg == 1) _lostAt = _caWallLostAt >= 0 ? _caWallLostAt : _dist;   // v9: start of a gap ([v26 CA] dated back past a curve)
+       if (_log) _log->event(MissionLog::EV_WALL_LOST);     // gap / door: keep the last target heading (gyro)
+     }
+     _pillars(s);
+   }
++#if V26_CURVE_AVOID
++  if (_caStep(s, now, l, r)) return;                   // [v26 CA] curving round something in the own lane
++#endif
+   _ds.setTarget(_tgt);
+   if (_ds.update(s.imuOk(), s.yawNowDeg(), _cruise(), now, l, r) == DriveStraight::FAIL) {
+     if (_log) _log->event(MissionLog::EV_FAILSAFE);
+@@ -3556,6 +3661,7 @@ String RouteMission::_statusJson(const S
+   j += ",\"state\":\""; j += kSt[_st < 20 ? _st : 0];
+   j += "\",\"leg\":"; j += _leg;
+   j += ",\"tap\":["; j += tapPh; j += ','; j += tapN; j += ','; j += tapLeft; j += ','; j += String(tapG, 1); j += ','; j += String(tapPk, 1); j += ','; j += String(tapThr, 1); j += ']';   // [v19_T]
++  j += ",\"ca\":["; j += (int)_ca.mode(); j += ','; j += String(_ca.nearM(), 2); j += ','; j += String(_ca.outRel(), 0); j += ','; j += String(_caBoost[0], 2); j += ','; j += String(_caBoost[1], 2); j += ']';   // [v26 CA] mode, m ahead, bend, turn gain R/L
+   j += ",\"msg\":\""; jsonEsc(j, _msg);
+   j += "\",\"q\":\""; jsonEsc(j, (_st == T1_ASK || _st == END_ASK) ? _q : ((_ihAsk && _st == HOLD) ? (_poleFound ? "Block I pole found - continue I -> K -> H?" : "At Block I and waiting. Continue the I -> K -> H route?") : ""));
+   j += "\",\"ihask\":\""; j += (_leg == 4 && !_poleUsed && (_ihAsk || _st == MANUAL || _st == PAUSED)) ? "1" : "0";
+diff -ruNp a/src/RouteMission.h b/src/RouteMission.h
+--- a/src/RouteMission.h	2026-12-09 17:38:05.000000000 +0000
++++ b/src/RouteMission.h	2026-12-09 23:33:42.013562740 +0000
+@@ -60,6 +60,9 @@
+ #ifndef V24_SEA_BOARD_SIDE
+ #define V24_SEA_BOARD_SIDE 1   // [v24] Open Sea start: board close on the right with the own lane free = landmark, not obstacle; ease left (false run 05.12.)
+ #endif
++#ifndef V26_CURVE_AVOID
++#define V26_CURVE_AVOID 1  // [v26] curved avoidance while driving (CurveAvoid.h): curve round an obstacle without stopping, narrow gaps; 0 = v25 exactly
++#endif
+ #ifndef V25_LM_RANGE
+ #define V25_LM_RANGE 1     // [v25] Open Sea landmarks: proven range first; only if nothing is found, a 2nd look further (row 14 m, walls 16 m), same gates; safety ranges unchanged
+ #endif
+@@ -120,6 +123,7 @@
+ #include "WallFit.h"
+ #include "MissionLog.h"
+ #include "LineRef.h"
++#include "CurveAvoid.h"   // [v26 CA] curved avoidance + narrow gaps (from cas_box_v3 / prakash_v3)
+ 
+ class RouteMission {
+ public:
+@@ -199,6 +203,16 @@ public:
+   // Leg 1 (before the turn-search zone): to the right, away from the wall. Open sea (before the end zone): to the left,
+   // then the existing start shift moves it back right. No room / it moves / anywhere else: it waits as before.
+   bool avoidOn = true;        // page: /mis/set?avoid=0 switches it off
++  // [v26 CA] CURVED AVOIDANCE (CurveAvoid.h, from cas_box_v3 / prakash_v3): while a leg drives, something in the own lane
++  // within 3 m -> curve round it with 35 cm room, or through the MIDDLE of a gap just wider than the body, without
++  // stopping; then back to the leg heading. Only where the route has no landmark / turn logic of its own (_caZone).
++  // Nothing free -> the rules above as before (HOLD, v12.2 bypass, recovery ladder). /mis/set?ca=0 -> v25 behaviour.
++  bool caOn = true;           // ca
++  float caKeepM = 0.35f;      // cakeep: wanted side room when passing (user: 35 cm)
++  float caV = 0.20f;          // cav: forward speed while curving
++  float caSeaLoM = 11.0f;     // casealo / caseahi: Open Sea window = the v13 measured bypass window (setts until ~8.5 m,
++  float caSeaHiM = 26.0f;     // funnel from ~26.5 m; a curve can move the rover up to ~0.8 m sideways)
++  bool caRail = false;        // carail=1: also in the railing corridor (leg 4 phase 2) before the ramp - NOT tested, off
+   float avoidS = 7.0f;        // seconds the obstacle must stand still (/mis/set?avoidt=..)
+   // v12.3 (log mis_003: with holdM 0.6 the rover came to rest 0.30-0.35 m from a person): on the open sea (before its end
+   // zone) it stops for something closer than this -> rest at about 0.7 m, and room for the bypass
+@@ -388,6 +402,17 @@ private:
+   float _front(const Sensors& s);
+   bool _near(float lim, uint32_t now);
+   void _leg1(const Sensors& s, float& l, float& r);
++  bool _caStep(const Sensors& s, uint32_t now, float& l, float& r);   // [v26 CA] true = it steers (l, r set)
++  bool _caZone() const;
++  bool _caPassOk(const Sensors& s);   // [v26 CA] curving past it: no hold for what is beside the curve
++  CurveAvoid _ca;
++  bool _caDrv = false;
++  uint32_t _caPlanMs = 0, _caLastMs = 0;
++  float _caWallLostAt = -1;   // [v26 CA] leg distance where the wall fit was first missed during a curve
++  float _caCos = 1;           // cos(heading - route heading) while curving (distance along the route)
++  float _caYawPrev = 0, _caBoost[2] = {1.0f, 1.0f};   // turn-rate check: [0] right, [1] left
++  uint32_t _caSlowMs = 0, _caRateMs = 0;
++  float _caOut = 0;
+   void _pillars(const Sensors& s);
+   void _startTurn(const Sensors& s, float tgt);
+   bool _turn(const Sensors& s, float tgt, float& l, float& r);   // true = done (tactics, see .cpp)
+diff -ruNp a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp	2026-12-09 17:38:05.000000000 +0000
++++ b/src/main.cpp	2026-12-09 23:33:42.013167104 +0000
+@@ -84,7 +84,7 @@ void setup() {
+   snprintf(boxSsid, sizeof(boxSsid), "CAS-Box-%02d", BOX_ID);
+   snprintf(boxPassword, sizeof(boxPassword), "CASbox%02d", BOX_ID);
+   const uint8_t channel = (BOX_ID % 2) ? 1 : 11;
+-  hmi.setTitle(String(TEAM_NAME " - CAS Box ") + BOX_ID + " - mission v25");   // TeamXB4: TEAM_NAME from platformio.ini
++  hmi.setTitle(String(TEAM_NAME " - CAS Box ") + BOX_ID + " - mission v26");   // [v26 CA] TeamXB4: TEAM_NAME from platformio.ini
+   hmi.enableDrivePad(MAX_SPEED);                 // limits /drive (manual buttons)
+   hmi.setCustomPageGz(kMissionPageMinGz, kMissionPageMinGzLen);   // [v20_A12] race page at "/"
+   WiFi.mode(WIFI_AP);
+diff -ruNp a/tools/ca_test/ca_test.cpp b/tools/ca_test/ca_test.cpp
+--- a/tools/ca_test/ca_test.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/tools/ca_test/ca_test.cpp	2026-12-09 23:33:42.013871061 +0000
+@@ -0,0 +1,158 @@
++// ca_test.cpp - host test of src/CurveAvoid.h (v26 CA) on simple scenes.
++//   g++ -O2 -std=c++17 -I../../src ca_test.cpp -o ca_test && ./ca_test
++// Model: skid steer, both wheels forward (arc law of RouteMission v26: d = 0.02 * e, |d| <= 0.12, v 0.20), speed
++// 1.03 m/s per command unit (MissionLog odometry), turn rate yawK deg/s per unit wheel difference (rover 7 field arcs
++// 6-9 deg/s median -> yawK 40). The leg = "keep heading 0, close in to y = 0" (like the wall follower, +-8 deg).
++// Mission guard emulated: HOLD when the +-16 deg front cone sees < 0.60 m (not while threading a gap with the own
++// lane free); a body contact = CRASH. 90 LiDAR bins, 4 deg, clockwise, 4 Hz, optional noise.
++#include <cstdio>
++#include <cmath>
++#include <vector>
++#include <string>
++#include <random>
++#include "CurveAvoid.h"
++
++struct Circ { float x, y, r, vx = 0, vy = 0; };
++struct Seg { float x1, y1, x2, y2; };
++struct Scene { std::string name; std::vector<Circ> c; std::vector<Seg> s; bool expectPass; float endX; };
++
++static float rayCirc(float ox, float oy, float dx, float dy, const Circ& c) {
++  const float fx = ox - c.x, fy = oy - c.y, b = fx * dx + fy * dy, cc = fx * fx + fy * fy - c.r * c.r, disc = b * b - cc;
++  if (disc < 0) return 1e9f;
++  const float t = -b - sqrtf(disc); return t > 0 ? t : 1e9f;
++}
++static float raySeg(float ox, float oy, float dx, float dy, const Seg& s) {
++  const float ex = s.x2 - s.x1, ey = s.y2 - s.y1, den = dx * ey - dy * ex;
++  if (fabsf(den) < 1e-9f) return 1e9f;
++  const float t = ((s.x1 - ox) * ey - (s.y1 - oy) * ex) / den, u = ((s.x1 - ox) * dy - (s.y1 - oy) * dx) / den;
++  return (t > 0 && u >= 0 && u <= 1) ? t : 1e9f;
++}
++static float distSeg(float px, float py, const Seg& s) {
++  const float ex = s.x2 - s.x1, ey = s.y2 - s.y1, L = ex * ex + ey * ey;
++  float t = L > 0 ? ((px - s.x1) * ex + (py - s.y1) * ey) / L : 0; t = t < 0 ? 0 : (t > 1 ? 1 : t);
++  return hypotf(px - s.x1 - t * ex, py - s.y1 - t * ey);
++}
++// clearance of the 0.30 x 0.26 body (sampled outline) to the scene
++static float clearance(const Scene& sc, float x, float y, float h) {
++  float m = 9;
++  for (int i = 0; i < 28; i++) {
++    float u, v;
++    if (i < 7) { u = -0.15f + 0.05f * i; v = 0.13f; } else if (i < 14) { u = -0.15f + 0.05f * (i - 7); v = -0.13f; }
++    else if (i < 21) { u = 0.15f; v = -0.13f + 0.0433f * (i - 14); } else { u = -0.15f; v = -0.13f + 0.0433f * (i - 21); }
++    const float px = x + u * cosf(h) - v * sinf(h), py = y + u * sinf(h) + v * cosf(h);
++    for (auto& c : sc.c) m = fminf(m, hypotf(px - c.x, py - c.y) - c.r);
++    for (auto& s : sc.s) m = fminf(m, distSeg(px, py, s));
++  }
++  return m;
++}
++
++struct Result { bool pass; std::string why; float minClr; int starts, gave; float maxLat; float t; };
++
++static float gHold = 0.60f, gLeftK = 1.0f, gLidarErrDeg = 0.0f;   // left-turn strength (rover 7: weak), LiDAR mounting error
++static Result run(const Scene& sc0, float yawK, float noiseCm, int seed, bool verbose) {
++  Scene sc = sc0;
++  std::mt19937 rng(seed); std::normal_distribution<float> nz(0, 1);
++  CurveAvoid ca;
++  float x = 0, y = 0, h = 0, t = 0;            // h rad, + left
++  const float dt = 0.02f;
++  float outAbs = 0; bool caOn = false; float tScan = -1;
++  uint16_t scan[90];
++  float minClr = 9, maxLat = 0; int holdT = 0;
++  while (t < 60.0f) {
++    for (auto& c : sc.c) if (hypotf(c.x - x, c.y - y) - c.r > 0.6f) { c.x += c.vx * dt; c.y += c.vy * dt; }   // moving obstacles (people stop 0.6 m from the rover)
++    if (t - tScan >= 0.25f) {                    // 4 Hz scan
++      tScan = t;
++      for (int i = 0; i < 90; i++) {
++        const float a = h - (i * 4 + 2 - gLidarErrDeg) * 0.0174533f, dx = cosf(a), dy = sinf(a);
++        float d = 8.0f;
++        for (auto& c : sc.c) d = fminf(d, rayCirc(x, y, dx, dy, c));
++        for (auto& s : sc.s) d = fminf(d, raySeg(x, y, dx, dy, s));
++        d += noiseCm / 100.0f * nz(rng);
++        scan[i] = d >= 7.99f ? 0 : (uint16_t)fmaxf(1.0f, d * 100.0f);
++      }
++      ca.setScan(scan, 90);
++    }
++    const float yawDeg = h * 57.2958f;
++    const float legTgt = fmaxf(-8.0f, fminf(8.0f, -20.0f * y));   // leg: heading 0, closes in to y = 0
++    // RouteMission v26: plan at 10 Hz (here every tick of 0.1 s)
++    static float tPlan = -1; if (t == 0) tPlan = -1;
++    if (t - tPlan >= 0.1f) { tPlan = t; caOn = ca.plan(legTgt, yawDeg, false, (uint32_t)(t * 1000) + 1, outAbs, 0.20f * 1.03f); }
++    float l, r;
++    const float tgt = caOn ? outAbs : legTgt;
++    float e = tgt - yawDeg; while (e > 180) e -= 360; while (e < -180) e += 360;
++    // the mission guard (front cone +-16 deg < 0.60 m) - not while threading with the own lane free >= 0.45 m
++    float cone = 9; for (int k = -4; k < 4; k++) { const uint16_t c = scan[(k + 90) % 90]; if (c) cone = fminf(cone, c / 100.0f); }
++    // v26 RouteMission::_caPassOk: curving -> the lane along the curve decides (cone < 0.45 still stops unless threading)
++    const bool passOk = caOn && (ca.threading() ? ca.strip(ca.outRel(), 0.13f, 0.6f) >= 0.15f : (ca.strip(ca.outRel(), 0.15f, 1.0f) >= 0.30f && cone >= 0.45f));
++    bool corner = false;
++    { const float hv = ca.threading() ? 0.16f : 0.21f;
++      for (int i = 0; i < 90 && !corner; i++) { if (!scan[i] || scan[i] > 250) continue;
++        const float a = -(i * 4 + 2) * 0.0174533f, px = scan[i] / 100.0f * cosf(a), py = scan[i] / 100.0f * sinf(a);
++        for (int j = 1; j <= 3; j++) if (fabsf(px - 0.1f * j) < 0.23f && fabsf(py) < hv) corner = true; } }
++    const bool stopNow = (cone < gHold && !(passOk && !corner)) || (corner && cone >= 0.45f && !caOn);
++    if (stopNow) { l = r = 0; holdT++; if (holdT > 50) return {false, "HOLD (guard stop, mission rules take over)", minClr, ca.starts(), ca.gaveUp(), maxLat, t}; }
++    else {
++      holdT = 0;
++      static float boost[2] = {1, 1}, prevH = 0, slowT = -1; if (t == 0) { boost[0] = boost[1] = 1; slowT = -1; prevH = h; }
++      const float rate = (h - prevH) * 57.3f / dt; prevH = h;
++      const int sd = e > 0 ? 1 : 0;
++      if (caOn && fabsf(e) > 6 && rate * (e > 0 ? 1 : -1) < 2) { if (slowT < 0) slowT = t; if (t - slowT >= 0.4f) { boost[sd] = fminf(boost[sd] + 0.25f, 2.0f); slowT = t; } }
++      else { slowT = -1; if (fabsf(e) < 3) boost[sd] = fmaxf(1.0f, boost[sd] - 0.01f * dt); }
++      const float dm = caOn ? fminf(0.12f * boost[sd], 0.17f) : 0.12f;
++      const float v = 0.20f, d = fmaxf(-dm, fminf(dm, (caOn ? 0.02f * boost[sd] : 0.045f) * e));
++      l = fmaxf(v - d, 0.06f); r = fmaxf(v + d, 0.06f);
++    }
++    const float vlin = 0.5f * (l + r) * 1.03f, w = yawK * (r - l) * (r > l ? gLeftK : 1.0f) * 0.0174533f;
++    x += vlin * cosf(h) * dt; y += vlin * sinf(h) * dt; h += w * dt; t += dt;
++    const float c = clearance(sc, x, y, h);
++    minClr = fminf(minClr, c); maxLat = fmaxf(maxLat, fabsf(y));
++    if (verbose && fmodf(t, 1.0f) < dt) printf("   t%5.1f x%5.2f y%+.2f h%+5.1f ca:%-26s near %.2f clr %.2f\n", t, x, y, h * 57.3f, ca.active() ? CurveAvoid::modeText(ca.mode()) : "-", ca.nearM(), c);
++    if (c <= 0.0f) return {false, "CRASH", c, ca.starts(), ca.gaveUp(), maxLat, t};
++    if (x >= sc.endX) return {true, "passed", minClr, ca.starts(), ca.gaveUp(), maxLat, t};
++  }
++  return {false, "time", minClr, ca.starts(), ca.gaveUp(), maxLat, t};
++}
++
++int main(int argc, char** argv) {
++  const bool verbose = argc > 1 && std::string(argv[1]) == "-v";
++  const std::string only = argc > 2 ? argv[2] : "";
++  std::vector<Scene> S;
++  S.push_back({"open: nothing", {}, {}, true, 8});
++  S.push_back({"box 50 cm ahead", {{4, 0, 0.25f}}, {}, true, 8});
++  S.push_back({"box 20 cm left of the line", {{4, 0.2f, 0.25f}}, {}, true, 8});
++  S.push_back({"pole 10 cm", {{4, 0, 0.05f}}, {}, true, 8});
++  S.push_back({"person-size, wall 0.7 m left", {{4, 0.3f, 0.2f}}, {{-1, 0.7f, 10, 0.7f}}, true, 8});
++  S.push_back({"two boxes (slalom)", {{3, 0.1f, 0.2f}, {6.5f, -0.2f, 0.2f}}, {}, true, 9});
++  S.push_back({"corridor 1.1 m, empty", {}, {{-1, 0.55f, 10, 0.55f}, {-1, -0.55f, 10, -0.55f}}, true, 8});
++  S.push_back({"corridor 0.8 m, empty", {}, {{-1, 0.40f, 10, 0.40f}, {-1, -0.40f, 10, -0.40f}}, true, 8});
++  S.push_back({"40 cm gap: box + long wall", {{4, 0.17f, 0.275f}}, {{-1, 0.55f, 10, 0.55f}, {-1, -0.50f, 10, -0.50f}}, true, 8});
++  S.push_back({"45 cm gap: box + long wall", {{4, 0.225f, 0.275f}}, {{-1, 0.55f, 10, 0.55f}, {-1, -0.50f, 10, -0.50f}}, true, 8});
++  S.push_back({"corridor 1.5 m, box middle", {{4, 0, 0.2f}}, {{-1, 0.75f, 10, 0.75f}, {-1, -0.75f, 10, -0.75f}}, true, 8});
++  S.push_back({"30 cm gap (too narrow)", {{4, 0.075f, 0.275f}}, {{-1, 0.60f, 10, 0.60f}, {-1, -0.50f, 10, -0.50f}}, false, 8});
++  S.push_back({"wall across (must not pass)", {}, {{4, -3, 4, 3}}, false, 8});
++  { Scene m{"person walking towards it", {{6, 0, 0.2f, -0.6f, 0}}, {}, false, 8}; S.push_back(m); }
++  { Scene m{"person crossing slowly", {{4, -1.5f, 0.2f, 0, 0.3f}}, {}, true, 8}; S.push_back(m); }
++  int ok = 0, n = 0;
++  for (int pass = 0; pass < 5; pass++) {
++    const float yawK = pass == 1 ? 25.0f : 40.0f; gHold = pass == 2 ? 1.0f : 0.60f;
++    gLeftK = pass == 3 ? 0.35f : 1.0f; gLidarErrDeg = pass == 4 ? 3.0f : 0.0f;
++    const char* what[] = {"rover 7 field arcs", "slow turning, worst case", "Open Sea hold 1.0 m", "rover 7: LEFT turns 35 % as strong (log_048)", "LiDAR mounted 3 deg off"};
++    printf("=== %s (turn %.0f deg/s per unit, hold %.2f m)\n", what[pass], yawK, gHold);
++    for (auto& sc : S) {
++      if (!only.empty() && sc.name.find(only) == std::string::npos) continue;
++      int pass = 0; float worst = 9; std::string why; int starts = 0; float lat = 0;
++      for (int seed = 0; seed < 5; seed++) {
++        const Result r = run(sc, yawK, seed == 0 ? 0.0f : 2.0f, seed, verbose && seed == 0);
++        if (r.pass) pass++; else why = r.why;
++        worst = fminf(worst, r.minClr); starts += r.starts; lat = fmaxf(lat, r.maxLat);
++      }
++      const bool good = sc.expectPass ? pass == 5 : pass == 0 && worst > 0;
++      if (sc.name.find("person walking") != std::string::npos) printf("     (walking person: it must not curve into it; v25 waits for people)\n");
++      ok += good; n++;
++      printf("  %-30s %s  passed %d/5  min clearance %5.1f cm  max sideways %.2f m  avoid starts %d %s\n", sc.name.c_str(),
++             good ? "OK  " : "FAIL", pass, worst * 100, lat, starts, why.empty() ? "" : ("(" + why + ")").c_str());
++    }
++  }
++  printf("%d of %d checks as expected\n", ok, n);
++  return ok == n ? 0 : 1;
++}

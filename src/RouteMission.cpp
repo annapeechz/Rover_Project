@@ -3041,7 +3041,7 @@ void RouteMission::update(const Sensors& s, RoverLink& rover, float padL, float 
       }
       if (_endCnt >= 6) { _endCnt = 0; _endWall(s); break; }
       if (!(V24_SEA_BOARD_SIDE && sideOnly) && _near(pastStore ? holdM * 0.6f : seaHoldM, now)) { _prev = L2_GO; if (_log) _log->event(MissionLog::EV_HOLD); _go(HOLD); break; }
-      if (!V24_LM_CP && _dist2 > leg2MaxM) { if (_log) _log->event(MissionLog::EV_L2_MAX); if (_arTry(AR_L2_END, "Open Sea end landmark missing", s, now)) { l = r = 0; break; } _ask(END_ASK, "Maximum open-sea distance driven, no end wall seen."); break; }   // [v23.4] auto recovery
+      if (!V24_LM_CP && _dist2 > leg2MaxM + _arL2Ext) {   /* [XB4 Test2 fix] + metres from AR_L2_END tries */ if (_log) _log->event(MissionLog::EV_L2_MAX); if (_arTry(AR_L2_END, "Open Sea end landmark missing", s, now)) { l = r = 0; break; } _ask(END_ASK, "Maximum open-sea distance driven, no end wall seen."); break; }   // [v23.4] auto recovery
       // REFERENCES (v6 corridor). First match wins:
       //   4 LEFT ROW (trees/stakes/posts, 10-26 m, 4.5-8.5 m away): parallel + keep rowOffsetM -> heading AND side
       //   5 LEFT BUILDING (26-40 m): parallel + keep bldOffsetM                -> heading AND side position
@@ -4480,7 +4480,7 @@ void RouteMission::_us45(const Sensors& s, float l, float r) {
 // never thrash. Every attempt: EV_AR_START + serial line; every return to the phase: EV_AR_RESUME.
 void RouteMission::_arReset() {
   for (int i = 0; i < AR_N; i++) { _arN[i] = 0; _arT0[i] = 0; }
-  _arGOk = false; _arSite = 0; _arPh = 0; _arExt = 0; _rhOn = _rhSkip = false; _arBaseSet = false; _arTiltN = 0; _arTiltP = false; _arTiltMs = 0;
+  _arGOk = false; _arSite = 0; _arPh = 0; _arExt = 0; _arL2Ext = 0; _rhOn = _rhSkip = false; _arBaseSet = false; _arTiltN = 0; _arTiltP = false; _arTiltMs = 0;
 }
 
 bool RouteMission::_arTry(uint8_t site, const char* why, const Sensors& s, uint32_t now) {
@@ -4510,6 +4510,7 @@ bool RouteMission::_arTry(uint8_t site, const char* why, const Sensors& s, uint3
     case AR_HP_NOLINE: _arRev = 0; _arFwd = 1.5f; break;             // backed 4 m without the H line: forward again, re-check
     case AR_IH_RAMP: _arRev = 1.0f; break;                           // off the 2nd ramp backwards
     case AR_TURN_ROOM: _arRev = 0; _arStand = 5000; break;           // no room either way: wait, then the turn again
+    case AR_L2_END: _arRev = 0; break;                               // [XB4 Test2 fix] Open Sea end not reached yet: no reverse, stand 1.5 s and drive on
     default: break;
   }
   strlcpy(_arWhy, why, sizeof(_arWhy));
@@ -4627,7 +4628,7 @@ void RouteMission::_arResume(const Sensors& s, uint32_t now, float yaw) {
     case AR_IH_WIN: case AR_IH_TURN: case AR_IH_BLOCK: case AR_IH_STEPS: case AR_IH_LOST: case AR_IH_RAMP:
       _ihHold = false; _ihPHiMs = now; _ihPBase = _ihPLp; _go(IH); _ihGo(_ihPh, yaw); return;
     case AR_HOLD: _go(_prev == HOLD || !_prev ? (uint8_t)L4_FOLLOW : _prev); _realign(s, wrap180(_arHd + alt * step), "AUTO: line up"); return;
-    case AR_L2_END: _base = _tgt = yaw; _refKind = 0; _refN = _refI = 0; _frontSeen = false; _seaEi = 0; _go(L2_GO); return;
+    case AR_L2_END: _arL2Ext += 4.0f; /* [XB4 Test2 fix] drive 4 m further per try (was: re-failed at once, Test 2) */ _base = _tgt = yaw; _refKind = 0; _refN = _refI = 0; _frontSeen = false; _seaEi = 0; _go(L2_GO); return;
     default: _go(_arRet ? _arRet : (uint8_t)L4_FOLLOW); return;
   }
 }

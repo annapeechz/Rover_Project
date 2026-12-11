@@ -799,6 +799,7 @@ private:
   uint8_t _arSite = 0, _arPh = 0, _arRet = 0, _arN[AR_N] = {0}, _arTiltN = 0;
   uint32_t _arT0[AR_N] = {0}, _arMs = 0, _arWaitMs = 0, _arTiltMs = 0, _arTickMs = 0;
   float _arD = 0, _arSide = 1.0f, _arHd = 0, _arRev = 0, _arFwd = 0, _arStand = 1500, _arBase = 0, _arExt = 0;
+  float _arL2Ext = 0;   // [XB4 Test2 fix] Open Sea: extra metres granted by AR_L2_END tries (own variable, not shared with leg 4 _arExt)
   bool _arTiltP = false, _arBaseSet = false, _rhOn = false, _rhSkip = false;
   float _rhTgt = 0; uint32_t _rhMs = 0;
   float _arGX = 0, _arGY = 0, _arGDir = 0; bool _arGOk = false, _arRevHold = false;   // [v21_C9 r2] last good K wall fit (odometry)

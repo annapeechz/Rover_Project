@@ -1,0 +1,712 @@
+==========================================================================================================================
+ vinay_XB4_v26_3.patch  -  vinay_XB4 v26.1 (the code you tested on 11.12.2026)  ->  v26.3
+ = v26.2 (LiDAR-first detection + fixes from log mis_001) + v26.3 (fixes for the team findings of 11.12.2026)
+ Date 2026-12-12. Apply in the vinay_XB4 folder:  patch -p1 < vinay_XB4_v26_3.patch   (or: git apply vinay_XB4_v26_3.patch)
+ Undo: patch -p1 -R < vinay_XB4_v26_3.patch.  This header is ignored by patch / git apply.
+ Changed lines are marked [v26.2] or [v26.3]. Every part has its own switch (0 = that part as before).
+ Line numbers = in the NEW files.  + = added, ~ = changed.
+==========================================================================================================================
+
+ NEW FILES   docs/V26_2_FIXES.md, docs/V26_3_FIXES.md   (notes for the team, field test lists)
+
+ platformio.ini      line  27  ~ commented option  ; -D TRIM_START=0.50  (this rover's start trim)        [v26.3]
+ src/RoverTrim.h     line  31  + TRIM_START build flag overrides the start trim                         [v26.3]
+
+ src/RouteMission.h
+ ------------------
+ line  64  switches        + V26_LIDAR_FIRST, V26_ODO_FIX, V26_L2_END_SEEK, V26_PITCH_CHECK, V26_TRIM_WARN   [v26.2]
+ line  79  switches        + V26_START_FIX, V26_SOFT_STOP, V26_RAMP_POWER                                  [v26.3]
+ line 241  settings        + laneHold, laneHalfM, usAloneCm 22, usLowCm 35, odoFix, odoScale, leg2SeekM     [v26.2]
+ line 248  settings        + legScale[5] (per leg), slowFromM 1.6, slowMinK 0.55, rampPow 0.42             [v26.3]
+ line 449  private         + ultrasonic / speed-check / Open Sea / pitch / wheel state                      [v26.2]
+ line 451  private/public  + start-orient counters, ramp state; legScaleOf(), setLegScale() for main.cpp    [v26.3]
+ line 470  _cruise()       ~ leg-4 ramp speed only while climbing (rampPow), else l4Speed                    [v26.3]
+
+ src/RouteMission.cpp
+ --------------------
+ line   67  begin() parser       + keys lanehold, lanehalf, usalone, uslow, odofix, l2seek, odoscale       [v26.2]
+ line   69  begin() parser       + keys slowfrom, slowmin, rampp; odoscale sets every leg                  [v26.3]
+ line  152  _front()             + pitch check                                                             [v26.2]
+ line  191  _front()             + body lane                                                               [v26.2]
+ line  226  _front()             ~ ultrasonic confirm / suspect (LiDAR first)                              [v26.2]
+ line  512  _turn() curve piece  ~ US_BLOCK only < 22 cm alone                                             [v26.2]
+ line 1211  _startOrient()       ~ time limit +80 s while the turn makes progress (max 200 s)             [v26.3]
+ line 1235  _startOrient()       + wall not clear after a turn: look again (2x) instead of "Not started"   [v26.3]
+ line 1243  _startOrient()       + after a turn <= 10 deg left is enough                                   [v26.3]
+ line 2222  leg 4 ramp code      + RAMP POWER: climb flag from the pitch (on 2.5 deg / 0.5 s, off 1.5 deg / 1 s) [v26.3]
+ line  671, 1043, 1293, 2901     ~ leg starts clear the Open Sea extra distance                            [v26.2]
+ line 2720, 2728  NEW _odoWall(), _odoLearn()  speed check with the LiDAR                                  [v26.2]
+ line 2729  _odoLearn()          + one speed factor PER LEG (kept, used again at the next run)            [v26.3]
+ line 2763  noteOutput()         ~ counted distances x the learned factor                                  [v26.2]
+ line 2853, 2856  update()       + speed check each loop; wheel check                                      [v26.2]
+ line 2894  update() start      ~ start orient also resets its new counters                               [v26.3]
+ line 3192, 3287, 3290  update() ~ HOLD at < 0.45 m: hard ramp only < 0.35 m or a corner stop              [v26.3]
+ line 3301  update() L2_GO       ~ Open Sea max: seek the end wall, grace, max 3 tries                     [v26.2]
+ line 3664, 3672  update() output ~ forward gate on confirmed objects; half speed while suspect             [v26.2]
+ line 3675  update() output     + SMOOTH BRAKING: 100 % above 1.6 m -> 55 % at 0.6 m (legs 1-3)           [v26.3]
+ line 3862  _statusJson()        + "v262":[...]                                                            [v26.2]
+
+ src/main.cpp
+ ------------
+ line  87  setup()   ~ title "mission v26.3"
+ line 100  setup()   + speed factors per leg loaded from flash (namespace "v26odo"); /cal?reset=1 clears them  [v26.3]
+ line 130  loop()    + leg finished: its speed factor saved to flash (only when changed)                        [v26.3]
+==========================================================================================================================
+
+--- a/platformio.ini
++++ b/platformio.ini
+@@ -24,6 +24,9 @@
+     ; >>> Pitch sign of OUR box: tilt the box nose UP on the bench, the page must show pitch > 0.
+     ; >>> If it shows < 0, remove the ; in front of the next line.
+     ; -D PITCH_SIGN=-1.0f
++    ; >>> [v26.3] OUR rover's start wheel trim (used until the self-calibration is stored after leg 1). mis_001 rover: about 0.50.
++    ; >>> Remove the ; to use it (see docs/V26_3_FIXES.md).
++    ; -D TRIM_START=0.50
+ ; Library versions = "tested versions" table of the course starter README
+ lib_deps =
+     esp32async/ESPAsyncWebServer @ 3.9.2
+--- a/src/RoverTrim.h
++++ b/src/RoverTrim.h
+@@ -28,5 +28,9 @@
+ // gentle gyro heading hold on top of this trim.
+ static const float kTrimSpeed = 0.25f;
+ // ROVER 7 (campus_10.3, 10 Nov): the learning needed +0.30 on top of -0.046, so the total is about +0.25. It is the start value now (rover 1-6: -0.046).
+-static const float kTrimIndoor025 = (BOX_NO == 7) ? +0.25f : -0.046f;   // other boxes: measured kit value; the drive learns the rest (up to +-0.60)
++#ifdef TRIM_START   // [v26.3] -D TRIM_START=0.50 in platformio.ini: this rover's own start trim. Without a stored calibration (first run,
++static const float kTrimIndoor025 = TRIM_START;   //   after /cal?reset=1, after another program used the flash) the rover would start with -0.046
++#else              //   and needs most of leg 1 to learn its real value (mis_001 rover: about +0.5) - a likely cause of "the first run is bad".
++static const float kTrimIndoor025 = (BOX_NO == 7) ? +0.25f : -0.046f;
++#endif   // other boxes: measured kit value; the drive learns the rest (up to +-0.60)
+ static const float kTrimGainDegSPerUnit = 8.6f; // measured at 0.25: drift change per unit trim
+--- a/src/RouteMission.h
++++ b/src/RouteMission.h
+@@ -60,6 +60,30 @@
+ #ifndef V24_SEA_BOARD_SIDE
+ #define V24_SEA_BOARD_SIDE 1   // [v24] Open Sea start: board close on the right with the own lane free = landmark, not obstacle; ease left (false run 05.12.)
+ #endif
++#ifndef V26_LIDAR_FIRST
++#define V26_LIDAR_FIRST 1  // [v26.2] obstacle detection LiDAR-first (cas_box_v3 style): the hold looks at the rover's own LANE, the front
++#endif                     //   ultrasonic stops alone only below usAloneCm; between that and 45 cm the LiDAR must agree (log mis_001: 3 false holds)
++#ifndef V26_ODO_FIX
++#define V26_ODO_FIX 1      // [v26.2] leg distance scaled by the speed the LiDAR measures (wall ahead / behind); mis_001: rover at ~0.5-0.8 of the assumed speed
++#endif
++#ifndef V26_L2_END_SEEK
++#define V26_L2_END_SEEK 1  // [v26.2] Open Sea max distance: end wall in sight -> drive on to it; no recovery loop (mis_001: 4 x L2_MAX -> STOP)
++#endif
++#ifndef V26_PITCH_CHECK
++#define V26_PITCH_CHECK 1  // [v26.2] nose-down "slope" without the ground where the beam must meet it = IMU pitch drift, not a slope (mis_001: -14 deg -> 0 at a stop)
++#endif
++#ifndef V26_TRIM_WARN
++#define V26_TRIM_WARN 1    // [v26.2] page / serial warning when the wheel trim is extreme (mis_001: 0.10 / 0.34 = trim 0.55)
++#endif
++#ifndef V26_START_FIX
++#define V26_START_FIX 1    // [v26.3] random start: a lost wall after a turn is measured again (not "Not started"), <= 10 deg left after a
++#endif                     //   turn is good enough (the start accepts 20), the time limit grows while the turn still makes progress
++#ifndef V26_SOFT_STOP
++#define V26_SOFT_STOP 1    // [v26.3] smoother braking: slow down while closing in on something (1.6 m -> 0.6 m), hard ramp only < 0.35 m
++#endif
++#ifndef V26_RAMP_POWER
++#define V26_RAMP_POWER 1   // [v26.3] leg 4 ramp: more power while the nose is up, normal speed again as soon as the rover is level
++#endif
+ #ifndef V26_CURVE_AVOID
+ #define V26_CURVE_AVOID 1  // [v26] curved avoidance while driving (CurveAvoid.h): curve round an obstacle without stopping, narrow gaps; 0 = v25 exactly
+ #endif
+@@ -213,6 +237,18 @@
+   float caSeaLoM = 11.0f;     // casealo / caseahi: Open Sea window = the v13 measured bypass window (setts until ~8.5 m,
+   float caSeaHiM = 26.0f;     // funnel from ~26.5 m; a curve can move the rover up to ~0.8 m sideways)
+   bool caRail = false;        // carail=1: also in the railing corridor (leg 4 phase 2) before the ramp - NOT tested, off
++  // [v26.2] LiDAR-first detection / fixes from log mis_001 (11.12.2026)
++  bool laneHold = true;       // lanehold: the hold distance is measured in the rover's own lane (body + 5 cm), not a +-16 deg cone
++  float laneHalfM = 0.18f;    // lanehalf: half width of that lane (0.13 body + 0.05)
++  uint8_t usAloneCm = 22;     // usalone: the front ultrasonic stops the rover ALONE only below this (LiDAR sees nothing < 0.35 m)
++  uint8_t usLowCm = 35;       // uslow: low object below the LiDAR (v24 rule / v25 forward gate): 4 readings in a row below this, spread <= 15 cm (was 3 x 45 / 40 cm)
++  bool odoFix = true;         // odofix: leg distance x the speed the LiDAR measures
++  float odoScale = 1.0f;      // the measured factor (read only; starts at 1)
++  float leg2SeekM = 5.0f;     // Open Sea: a flat end wall within this at the max distance -> drive on to it (max +12 m)
++  float legScale[5] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};   // [v26.3] learned speed factor PER LEG (corridor tiles, Open Sea grass ... differ); kept in flash
++  float slowFromM = 1.6f;     // [v26.3] slowfrom: start slowing down when something is this close ahead (legs 1-3)
++  float slowMinK = 0.55f;     // [v26.3] slowmin: speed factor at the hold distance (0.55 = 55 %)
++  float rampPow = 0.42f;      // [v26.3] rampp: leg-4 speed while climbing the ramp (normal l4Speed 0.30)
+   float avoidS = 7.0f;        // seconds the obstacle must stand still (/mis/set?avoidt=..)
+   // v12.3 (log mis_003: with holdM 0.6 the rover came to rest 0.30-0.35 m from a person): on the open sea (before its end
+   // zone) it stops for something closer than this -> rest at about 0.7 m, and room for the bypass
+@@ -408,7 +444,19 @@
+   CurveAvoid _ca;
+   bool _caDrv = false;
+   uint32_t _caPlanMs = 0, _caLastMs = 0;
+-  float _caWallLostAt = -1;   // [v26 CA] leg distance where the wall fit was first missed during a curve
++  float _caWallLostAt = -1;
++  float _odoRaw = 0, _odoPrevRaw = 0, _odoPrevF = -1, _odoPrevB = -1, _odoPrevYaw = 0, _odoR[9] = {0}; uint8_t _odoN = 0, _odoI = 0; uint32_t _odoMs = 0;   // [v26.2]
++  int _usH5[5] = {300, 300, 300, 300, 300}; uint8_t _usH5I = 0; bool _usConfirm = false; int _usConfLo = 300; uint32_t _usSlowUntil = 0;   // [v26.2] LiDAR-first ultrasonic
++  float _l2Extra = 0; uint8_t _l2MaxN = 0;   // [v26.2] Open Sea: extra distance granted after the max, max events
++  uint8_t _odoLeg = 0, _soLostN = 0; uint32_t _soProgMs = 0; float _soProgYaw = 0; float _rampUp = 0; bool _rampClimb = false; uint32_t _rampOnMs = 0, _rampOffMs = 0;   // [v26.3]
++public:
++  float legScaleOf(uint8_t lg) const { return lg < 5 ? legScale[lg] : 1.0f; }   // [v26.3] for main.cpp (flash)
++  void setLegScale(uint8_t lg, float k) { if (lg < 5 && k >= 0.4f && k <= 1.3f) legScale[lg] = k; }
++  uint8_t odoSamples() const { return _odoN; }
++private:
++  bool _pitchDrift = false, _trimWarned = false; uint32_t _pcMs = 0, _pcBackMs = 0; float _pitch0Old = 0, _trimBadS = 0;   // [v26.2]
++  void _odoLearn(const Sensors& s, uint32_t now); float _odoWall(const Sensors& s, int c0) const;
++  float _ks() const { return (V26_ODO_FIX && odoFix) ? odoScale : 1.0f; }   // [v26.2] distance scale   // [v26 CA] leg distance where the wall fit was first missed during a curve
+   float _caCos = 1;           // cos(heading - route heading) while curving (distance along the route)
+   float _caYawPrev = 0, _caBoost[2] = {1.0f, 1.0f};   // turn-rate check: [0] right, [1] left
+   uint32_t _caSlowMs = 0, _caRateMs = 0;
+@@ -419,7 +467,11 @@
+   void _tac(uint8_t t, const Sensors& s);
+   void _motion(const Sensors& s, uint32_t now);
+   float _cruise() const {                     // v9: no automatic speed-up; base (leg 4: l4Speed) + your override
++#if V26_RAMP_POWER
++    const float b = (_leg == 4) ? ((_l4Ph >= 2 && _l4Ph < 4 && _rampClimb) ? fmaxf(l4Speed, rampPow) : (_l4Look && _l4Ph < 4 ? fminf(l4Speed, l4LookSpeed) : l4Speed)) : speed;   // [v26.3] ramp power only while the nose is up
++#else
+     const float b = (_leg == 4) ? ((_l4Ph >= 2 && _l4Ph < 4 && _rampSeen) ? fmaxf(l4Speed, 0.35f) : (_l4Look && _l4Ph < 4 ? fminf(l4Speed, l4LookSpeed) : l4Speed)) : speed;   // [v17B] look mode: slow
++#endif
+     const bool straight = _st == L1_FOLLOW || _st == L2_GO || _st == L3_FOLLOW || _st == L4_FOLLOW;
+     const bool protectedPhase = _rhOn || _pmOn || _a1Ph || _hpPh || _parkPh || _kRevPh || _gSlow ||
+                                 (_st == L4_FOLLOW && (_l4Ph == 20 || (_l4Look && _l4Ph < 4)));
+--- a/src/RouteMission.cpp
++++ b/src/RouteMission.cpp
+@@ -64,6 +64,9 @@
+ #if CAS_FULL_DASH   // [v20_A12] flash: URL-only tuning keys (never sent by the page), see A12/REPORT.md
+     f("avoidt", avoidS, 3.0f, 60.0f); f("seahold", seaHoldM, 0.6f, 1.5f); f("avlo", avLoM, 0.0f, 40.0f); if (q->hasParam("ih")) ihAuto = q->getParam("ih")->value() == "1"; f("ihpitch", ihPitchAbort, 1.0f, 6.0f); if (q->hasParam("anchor")) headAnchor = q->getParam("anchor")->value() == "1"; if (q->hasParam("rtol")) LineRef::rangeTol = q->getParam("rtol")->value() == "1"; if (q->hasParam("blend")) blendTurn = q->getParam("blend")->value() == "1"; f("avhi", avHiM, 0.0f, 60.0f); if (q->hasParam("avoid")) avoidOn = q->getParam("avoid")->value() == "1";   // v12.2
+     if (q->hasParam("ca")) caOn = q->getParam("ca")->value() == "1"; f("cakeep", caKeepM, 0.15f, 0.60f); f("cav", caV, 0.12f, 0.30f);   // [v26 CA]
++    if (q->hasParam("lanehold")) laneHold = q->getParam("lanehold")->value() == "1"; f("lanehalf", laneHalfM, 0.13f, 0.40f); { float n = usAloneCm; f("usalone", n, 0.0f, 60.0f); usAloneCm = (uint8_t)n; } { float n = usLowCm; f("uslow", n, 0.0f, 60.0f); usLowCm = (uint8_t)n; }   // [v26.2]
++    if (q->hasParam("odofix")) odoFix = q->getParam("odofix")->value() == "1"; f("l2seek", leg2SeekM, 0.0f, 10.0f); if (q->hasParam("odoscale")) { f("odoscale", odoScale, 0.4f, 1.3f); _odoN = 0; _odoI = 0; for (int i = 0; i < 5; i++) legScale[i] = odoScale; }   // start value from an earlier log (all legs)
++    f("slowfrom", slowFromM, 0.8f, 3.0f); f("slowmin", slowMinK, 0.3f, 1.0f); f("rampp", rampPow, 0.30f, 0.50f);   // [v26.3]
+     f("casealo", caSeaLoM, 0.0f, 40.0f); f("caseahi", caSeaHiM, 0.0f, 60.0f); if (q->hasParam("carail")) caRail = q->getParam("carail")->value() == "1";
+     f("x5wall", x5WallM, 1.9f, 3.5f); f("x5turn", x5TurnM, 2.5f, 4.5f); f("x6min", x6MinM, 1.0f, 3.5f); f("x6turn", x6TurnM, 1.5f, 3.5f);   // [Ghanshyam] v12.7
+     f("x7wall", x7WallM, 1.5f, 3.0f); f("x7stop", x7StopM, 0.5f, 2.0f); f("x7max", x7MaxM, 3.0f, 15.0f); if (q->hasParam("ext")) extOn = q->getParam("ext")->value() == "1";
+@@ -139,12 +142,43 @@
+ }
+ 
+ float RouteMission::_front(const Sensors& s) {
++#if V26_PITCH_CHECK
++  float dp = s.pitchDeg() - _pitch0;
++#else
+   const float dp = s.pitchDeg() - _pitch0;
++#endif
+   _slope = fabsf(dp) > 3.0f;
++#if V26_PITCH_CHECK
++  { // [v26.2] PITCH CHECK. Nose down by dp deg puts the LiDAR beam (lidarH up) on the ground at lidarH / tan(dp). If the
++    // straight-ahead beams see FURTHER than that + 1 m, the nose is not down: the IMU pitch is wrong (mis_001 Open Sea:
++    // pitch -4..-14 deg for 136 s with the LiDAR seeing 7-10 m ahead; at 455.5 s it jumped back to 0 while standing).
++    // Then: no slope (curve avoid and the hold work normally) and after 1.5 s the level is learned again (_pitch0).
++    // When the IMU comes back to the old level for 1 s, the old level is restored.
++    const uint32_t ms = millis();
++    if (_slope && dp < -3.0f && _leg <= 3 && s.lidarOk() && s.imuOk()) {   // not on leg 4 (ramps: their own logic)
++      const float rg0 = lidarH / tanf(-dp * DEG_TO_RAD);
++      int far = 0;   // no echo counts as far: a beam that really points at the ground 1-4 m ahead always echoes
++      for (int k = -2; k <= 1; k++) { const uint16_t c = s.lidarCm((uint8_t)((k + Sensors::kLidarPoints) % Sensors::kLidarPoints)); if (!c || c / 100.0f > rg0 + 1.0f) far++; }
++      if (far == 4) {   // (a long steady down slope also passes: then the slope IS the new level, which is right for the LiDAR too)
++        _slope = false;
++        if (!_pcMs) _pcMs = ms ? ms : 1;
++        if (ms - _pcMs >= 1500) {
++          if (!_pitchDrift) _pitch0Old = _pitch0;
++          _pitch0 = s.pitchDeg(); _pitchDrift = true; _pcMs = 0; dp = 0;
++          if (_log) _log->event(MissionLog::EV_GHOST);   // logged as a ghost (no new event number: log format unchanged)
++        }
++      } else _pcMs = 0;
++    } else _pcMs = 0;
++    if (_pitchDrift && s.imuOk()) {
++      if (fabsf(s.pitchDeg() - _pitch0Old) < 2.0f) { if (!_pcBackMs) _pcBackMs = ms ? ms : 1; if (ms - _pcBackMs >= 1000) { _pitch0 = _pitch0Old; _pitchDrift = false; _pcBackMs = 0; dp = s.pitchDeg() - _pitch0; _slope = fabsf(dp) > 3.0f; } }
++      else _pcBackMs = 0;
++    }
++  }
++#endif
+   const float rg = _slope ? lidarH / tanf(fabsf(dp) * DEG_TO_RAD) : 99.0f;   // where the tilted beam meets the ground
+   float best = 9.9f;
+   const int us = s.usCm(0);
+-  if (millis() - _usHistMs >= 250) { _usHistMs = millis(); _usHist[_usHistI] = us; _usHistI = (_usHistI + 1) % 3; }
++  if (millis() - _usHistMs >= 250) { _usHistMs = millis(); _usHist[_usHistI] = us; _usHistI = (_usHistI + 1) % 3; _usH5[_usH5I] = us; _usH5I = (_usH5I + 1) % 5; }   // [v26.2] + 5-reading history
+   if (s.lidarOk()) {
+     auto bin = [&](int k) { return s.lidarCm((uint8_t)((k + 2 * Sensors::kLidarPoints) % Sensors::kLidarPoints)); };
+     int kBest = 0;
+@@ -153,6 +187,15 @@
+       const float m = cm / 100.0f;
+       if (cm && m < best && m < rg - 0.30f) { best = m; kBest = k; }
+     }
++#if V26_LIDAR_FIRST
++    if (laneHold)   // [v26.2] rover LANE (cas_box_v3): the +-16 deg cone misses a thing at the body edge closer than ~0.6 m;
++      for (int k = -7; k <= 6; k++) {   //   beams 20-28 deg out count when the point lies inside the body lane (forward distance)
++        if (k >= -4 && k < 4) continue;
++        const uint16_t cm = bin(k); if (!cm) continue;
++        const float m = cm / 100.0f, a = k * 4.0f * DEG_TO_RAD, x = m * cosf(a), y = fabsf(m * sinf(a));
++        if (y < laneHalfM && x < 0.6f && x < best && m < rg - 0.30f) { best = x; kBest = k; }
++      }
++#endif
+     // v8.1: a NEAR LiDAR obstacle (< 0.6 m) is VERIFIED before the rover stops for it:
+     //  - the FRONT ultrasonic (horizontal one; the 45-deg-down one only sees the ground) agrees: median of its last
+     //    3 readings below 50 cm (its floor echo is 50-90 cm: 40 % of all readings with nothing in front) and not
+@@ -178,8 +221,32 @@
+     }
+   }
+   _lidarFront = best;
+-  const bool near = us > 2 && us < 35;   // v10: was 25 (campus_9: bollard at 28-35 cm was not stopped for)
+   const uint32_t now = millis();
++#if V26_LIDAR_FIRST
++  // [v26.2] LiDAR-first (cas_box_v3 style). The LiDAR is the obstacle sensor; the front ultrasonic only covers what the
++  // LiDAR cannot see: closer than 0.35 m or lower than its 0.25 m beam. Log mis_001: 55 of 1405 driving records had the
++  // ultrasonic < 40 cm with the LiDAR clear, 3 of them stopped the rover (208 s: 41-35 cm, 455 s: 42-39 cm, 504 s: 21,17,17
++  // then 300 / 59 cm while standing = floor / grass echo). Now:
++  //   CONFIRM (stop) : 4 readings in a row (1 s) below usLowCm, spread <= 15 cm, not on a slope   -> low object, stop
++  //            or    : reading below 45 cm AND the LiDAR (+-24 deg) sees something within reading + 20 cm (they agree)
++  //            or    : 2 readings in a row below usAloneCm/2 (= 11 cm: about to touch, no time to wait)
++  //   SUSPECT (slow) : a reading below 45 cm after one below 60 cm -> half speed for 1.5 s while the next readings decide
++  { auto H = [&](int back) { return _usH5[(_usH5I + 5 - 1 - back) % 5]; };
++    auto inR = [](int v, int hi) { return v > 2 && v < hi; };
++    float lidNear = 9.9f;
++    if (s.lidarOk()) for (int k = -6; k <= 6; k++) { const uint16_t c = s.lidarCm((uint8_t)((k + Sensors::kLidarPoints) % Sensors::kLidarPoints)); if (c) lidNear = fminf(lidNear, c / 100.0f); }
++    int lo = 999, hi = 0; bool all4 = true;
++    for (int i = 0; i < 4; i++) { const int v = H(i); if (!inR(v, usLowCm)) all4 = false; lo = min(lo, v); hi = max(hi, v); }
++    const bool agree = inR(us, 45) && lidNear <= us / 100.0f + 0.20f;
++    const bool touch = inR(H(0), usAloneCm / 2) && inR(H(1), usAloneCm / 2);
++    _usConfirm = (all4 && hi - lo <= 15 && !_slope) || agree || touch;
++    _usConfLo = _usConfirm ? (agree ? us : (touch ? min(H(0), H(1)) : lo)) : 300;
++    if (inR(H(0), 45) && inR(H(1), 60)) _usSlowUntil = now + 1500;   // < 45 cm after < 60 cm (not a lone spike): slow down while the next readings decide
++    if (_usConfirm) best = fminf(best, _usConfLo / 100.0f);
++  }
++  if (false) {   // v10 / v24 ultrasonic-alone stops replaced by the rule above
++#endif
++  const bool near = us > 2 && us < 35;   // v10: was 25 (campus_9: bollard at 28-35 cm was not stopped for)
+   if (!near) _usNearOn = false; else if (!_usNearOn) { _usNearOn = true; _usNearMs = now; }
+   if (near && now - _usNearMs >= 600) best = fminf(best, us / 100.0f);
+ #if V24_US_LOW_OBST
+@@ -190,6 +257,9 @@
+     if (lo > 2 && hi < 45 && hi - lo <= 12) best = fminf(best, lo / 100.0f);
+   }
+ #endif
++#if V26_LIDAR_FIRST
++  }   // [v26.2] end of the replaced ultrasonic-alone block
++#endif
+   return best;
+ }
+ 
+@@ -438,7 +508,11 @@
+         for (int i = -6; i <= 5; i++) { const uint16_t cm = s.lidarCm((uint8_t)((i + Sensors::kLidarPoints) % Sensors::kLidarPoints)); if (cm) nf = fminf(nf, cm / 100.0f); }
+         if (nf < 0.5f) _kNearMs = now ? now : 1;
+         if (_kBack) _kNearMs = 0;                                   // reversing away clears the memory
++#if V26_LIDAR_FIRST
++        usBlk = (u > 2 && u < min((int)curveUsCm, (int)usAloneCm) && !_slope) || (u > 2 && u < curveUsCm && nf < u / 100.0f + 0.20f) || (_kNearMs && nf >= 0.5f && now - _kNearMs < 3000);   // [v26.2] alone only < usAloneCm (mis_001 T1: 31 s, 8 pieces)
++#else
+         usBlk = (u > 2 && u < curveUsCm) || (_kNearMs && nf >= 0.5f && now - _kNearMs < 3000);
++#endif
+         if (usBlk && !_kUsWas && _log) _log->event(MissionLog::EV_US_BLOCK); _kUsWas = usBlk;
+       }
+       const bool lok = !curveUsCm || s.lidarOk();   // [v14.2]: no LiDAR frame = nothing is free
+@@ -594,7 +668,7 @@
+   const float crabUse = _crabN >= 6 ? _crabEst : crabPriorDeg;
+   _base = wrap180(_base - crabGain * crabUse);             // _base set by the caller (turn target or current heading)
+   _tgt = _base;
+-  _leg = 2; _dist2 = 0; _cp = _cpHit = _cpMiss = 0; _ebOn = false; _ebN = 0; _aimMs = 0;
++  _leg = 2; _dist2 = 0; _l2Extra = 0; _l2MaxN = 0; _cp = _cpHit = _cpMiss = 0; _ebOn = false; _ebN = 0; _aimMs = 0;
+   _refType = 0; _refKind = 0; _refN = _refI = 0; _refMs = 0; _rearSeen = _frontSeen = false; _lastMvT = _mvT; _ebOff = 0;
+   _latOff = 0; _refOff = 0; _seaEi = 0; _rowSeen = _bldSeen = false;
+   // the turn came later than pillarPastM past the pillar (it was only seen late): move right WHILE DRIVING -
+@@ -966,7 +1040,7 @@
+ // open sea HERE" button (any position / heading in the start area); otherwise right after the autonomous turn (only small corrections).
+ void RouteMission::_beginStartPose(const Sensors& s, bool placed) {
+   const uint32_t now = millis();
+-  _leg = 2; _dist2 = 0; _cp = _cpHit = _cpMiss = 0; _tgt = _base; _apOn = true; _apPh = 10; _apRound = 0; _apN = 0; _apHead = 0; _apLastE = 99; _apWn = 0; _apOrient = 0;
++  _leg = 2; _dist2 = 0; _l2Extra = 0; _l2MaxN = 0; _cp = _cpHit = _cpMiss = 0; _tgt = _base; _apOn = true; _apPh = 10; _apRound = 0; _apN = 0; _apHead = 0; _apLastE = 99; _apWn = 0; _apOrient = 0;
+   _apTrack = _apFallback = false; _apPlaced = false; _apPlaced0 = placed; _apSide = 0; _apYMin = -1.0f;
+   _apFwdDone = false; _apFwdM = _apFwdRolled = 0;   // [v23.5]
+   _apT0 = _apMs = _apMeasT0 = now;
+@@ -1133,7 +1207,16 @@
+ // (wall follower, left wall parallel); else pivot in place (full power, max 2 pivots) and look again. No wall -> "Not started", never a guess.
+ void RouteMission::_startOrient(const Sensors& s, uint32_t now) {
+   // [v18.1] timeout ABOVE the state guard: campus17 the orient stayed _soOn forever (state DONE -> early return, timeout never ran)
+-  if (now - _soT0 > (((curveSet >> 10) & 1) ? 120000u : 60000u)) { _soOn = false; strlcpy(_msg, "Not started: could not turn parallel to the wall in time", sizeof(_msg)); return; }   // [v14.1]: car-like orient may take longer
++#if V26_START_FIX
++  // [v26.3] the limit grows to 200 s while the turn still makes progress (>= 10 deg in the last 20 s): a slow but working
++  // car-like turn (mis_001: 58 deg took 19 s; mis_002: "not done after 2 min") is not cut off half way
++  if (_soOn) { const float yy = s.yawNowDeg(); if (!_soProgMs || fabsf(wrap180(yy - _soProgYaw)) >= 10.0f) { _soProgMs = now ? now : 1; _soProgYaw = yy; } }
++  const bool soProg = _soProgMs && now - _soProgMs < 20000;
++  if (now - _soT0 > ((((curveSet >> 10) & 1) ? 120000u : 60000u) + (soProg ? 80000u : 0u)) && (!soProg || now - _soT0 > 200000u)) { _soOn = false; _soProgMs = 0;
++#else
++  if (now - _soT0 > (((curveSet >> 10) & 1) ? 120000u : 60000u)) { _soOn = false;
++#endif
++  strlcpy(_msg, "Not started: could not turn parallel to the wall in time", sizeof(_msg)); return; }   // [v14.1]: car-like orient may take longer
+   if (_st != IDLE) return;                                              // pivoting: T1_TURN / T1_SETTLE
+   if (now - _soMs < 250) return;
+   _soMs = now;
+@@ -1148,8 +1231,17 @@
+     med = v[n / 2]; for (int i = 0; i < 8; i++) if (_soOk[i] && fabsf(wrap180(_soBear[i] - med)) <= 8.0f) agree++;
+   }
+   if (agree < 5 && soV14 && !_soFar) { _soFar = true; strlcpy(_msg, "start: no wall within 4 m - looking to 6 m", sizeof(_msg)); return; }   // v14
++#if V26_START_FIX
++  // [v26.3] after a turn the wall may be at a bad angle for one look (people, the corner, a car): look twice more (2 s each)
++  // before giving up - v26.2 said "Not started" at once although the wall was found in the round before
++  if (agree < 5 && _soRound > 0 && _soLostN < 2) { _soLostN++; snprintf(_msg, sizeof(_msg), "start: wall not clear after the turn - looking again (%u)", _soLostN); return; }
++  if (agree >= 5) _soLostN = 0;
++#endif
+   if (agree < 5) { _soOn = false; strlcpy(_msg, SO_WALL6 ? "Not started: no wall line within 6 m - place the rover near the B wall" : "Not started: no wall line within 4 m - place the rover near the B wall", sizeof(_msg)); return; }
+   float turn = wrap180(med + 90.0f);                                    // deg to the RIGHT that puts the wall on the left
++#if V26_START_FIX
++  if (_soRound > 0 && fabsf(turn) <= 10.0f && fabsf(turn) > TURN_OK_DEG) turn = 0;   // [v26.3] after a turn: <= 10 deg is good enough (the start itself accepts 20; the wall follower lines up)
++#endif
+   if (fabsf(turn) <= TURN_OK_DEG) { _soOn = false; _cmd = C_START; _soPass = SO_PASS; strlcpy(_msg, "wall on the left - starting", sizeof(_msg)); return; }
+   if (_soRound >= (soV14 ? 5 : 2)) { _soOn = false; strlcpy(_msg, "Not started: could not turn parallel to the wall", sizeof(_msg)); return; }
+   if (SO_AWAY && turn > 135.0f) turn -= 360.0f;   // [v16c] the wall is on the right and we face along it: turn LEFT (away from the wall, open room), not right into the facade
+@@ -1198,7 +1290,7 @@
+         }
+         _tpTurn = false; _startLeg2(s); break;
+       }
+-      _leg = 2; _dist2 = 0; _cp = _cpHit = _cpMiss = 0; _base = _turnTgt; _tgt = _base;
++      _leg = 2; _dist2 = 0; _l2Extra = 0; _l2MaxN = 0; _cp = _cpHit = _cpMiss = 0; _base = _turnTgt; _tgt = _base;
+       _bp = 0; _bdN = 0; _bdMs = 0;
+       _ds.start(s.yawNowDeg(), now); _ds.setTarget(_tgt);
+       strlcpy(_msg, "open sea start: looking for the board on the right", sizeof(_msg));
+@@ -2126,6 +2218,14 @@
+       else if (_entFrom < 0) _entN = 0;
+     }
+     const float up = pitch - _l4Flat;
++#if V26_RAMP_POWER
++    { // [v26.3] RAMP POWER: nose up > 2.5 deg for 0.5 s -> climb speed (rampPow); level again (< 1.5 deg) for 1 s -> normal speed.
++      // v26.2 kept 0.35 from "ramp seen" until the door (also on the flat top); before "ramp seen" (1 s) it climbed at 0.30.
++      _rampUp = up;
++      if (!_rampClimb) { if (up > 2.5f && _l4Ph >= 2 && _l4Ph < 4) { if (!_rampOnMs) _rampOnMs = now ? now : 1; if (now - _rampOnMs >= 500) { _rampClimb = true; _rampOffMs = 0; } } else _rampOnMs = 0; }
++      else { if (up < 1.5f || _l4Ph >= 4) { if (!_rampOffMs) _rampOffMs = now ? now : 1; if (now - _rampOffMs >= 1000) { _rampClimb = false; _rampOnMs = 0; } } else _rampOffMs = 0; }
++    }
++#endif
+     if (_l4Ph == 2 && !_rampSeen) {
+       if (up > 3.0f) {
+         if (!_rampMs) _rampMs = now;
+@@ -2610,14 +2710,64 @@
+   _ask(END_ASK, why);
+ }
+ 
++#if V26_ODO_FIX
++// [v26.2] SPEED CHECK WITH THE LIDAR. The leg distance is counted from the wheel command (no encoders): command x 1.03 m/s.
++// Log mis_001: counted 37.3 -> 44.9 m (7.6 m) while the wall ahead came only 8.7 -> 4.7 m closer (4.0 m): the rover drove
++// at ~0.5 of the assumed speed (weak RIGHT side - it needs 3.4x the left -, grass). So T1 came 4 m late and the Open Sea "ran out" at a counted 50 m.
++// Here: while driving straight (yaw steady, no curve, no turn) the change of the distance to a flat wall ahead (5 beams, 20 deg)
++// or behind (5 beams around 180 deg) is compared with the counted distance every >= 0.6 m. The median of the last 9 ratios
++// (0.25..1.6 accepted, result held in 0.4..1.3) scales every counted distance from then on.
++float RouteMission::_odoWall(const Sensors& s, int c0) const {
++  float v[5], lo = 99, hi = 0; int n = 0;   // 5 beams = 20 deg: a wall, not a person walking behind (mis_001 leg 1)
++  for (int d = -2; d <= 2; d++) { const uint16_t c = s.lidarCm((uint8_t)((c0 + d + Sensors::kLidarPoints) % Sensors::kLidarPoints)); if (c) { v[n] = c / 100.0f; lo = fminf(lo, v[n]); hi = fmaxf(hi, v[n]); n++; } }
++  if (n < 5) return -1;
++  if (hi - lo > fmaxf(0.25f, 0.05f * v[2]) || lo < 1.0f || hi > 11.0f) return -1;   // flat, solid, in range
++  return v[2];
++}
++
++void RouteMission::_odoLearn(const Sensors& s, uint32_t now) {
++  if (_leg != _odoLeg) {   // [v26.3] new leg = maybe new ground: keep what this leg learned, start the next one from ITS value
++    if (_odoLeg < 5 && _odoN >= 3) legScale[_odoLeg] = odoScale;
++    _odoLeg = _leg; odoScale = _leg < 5 ? legScale[_leg] : 1.0f; _odoN = 0; _odoI = 0; _odoMs = 0;
++  }
++  const bool straight = (_st == L1_FOLLOW || _st == L2_GO || _st == L3_FOLLOW || _st == L4_FOLLOW) && !_caDrv && _outV > 0.05f && s.lidarOk() && s.imuOk();
++  const float yaw = s.yawDeg();
++  if (!straight || fabsf(wrap180(yaw - _odoPrevYaw)) > 4.0f || now - _odoMs > 6000) {   // start a new window
++    _odoPrevRaw = _odoRaw; _odoPrevF = straight ? _odoWall(s, 0) : -1; _odoPrevB = straight ? _odoWall(s, Sensors::kLidarPoints / 2) : -1;
++    _odoPrevYaw = yaw; _odoMs = now; return;
++  }
++  const float dRaw = _odoRaw - _odoPrevRaw;
++  if (dRaw < 0.6f) return;
++  const float f = _odoWall(s, 0), b = _odoWall(s, Sensors::kLidarPoints / 2);
++  float sum = 0; int n = 0;
++  if (f > 0 && _odoPrevF > 0) { sum += (_odoPrevF - f) / dRaw; n++; }
++  if (b > 0 && _odoPrevB > 0) { sum += (b - _odoPrevB) / dRaw; n++; }
++  if (n) {
++    const float r = sum / n;
++    if (r > 0.25f && r < 1.6f) {
++      _odoR[_odoI] = r; _odoI = (_odoI + 1) % 9; if (_odoN < 9) _odoN++;
++      if (_odoN >= 3) {
++        float t[9]; for (int i = 0; i < _odoN; i++) t[i] = _odoR[i];
++        for (int i = 1; i < _odoN; i++) { const float x = t[i]; int j = i - 1; while (j >= 0 && t[j] > x) { t[j + 1] = t[j]; j--; } t[j + 1] = x; }
++        odoScale = fminf(1.3f, fmaxf(0.4f, t[_odoN / 2])); if (_leg < 5) legScale[_leg] = odoScale;   // [v26.3] per leg
++      }
++    }
++  }
++  _odoPrevRaw = _odoRaw; _odoPrevF = f; _odoPrevB = b; _odoPrevYaw = yaw; _odoMs = now;
++}
++#endif
++
+ void RouteMission::noteOutput(float l, float r, float dt) {
+   _outL = l; _outR = r; _outV = 0.5f * (l + r);
++#if V26_ODO_FIX
++  if (dt > 0 && dt < 0.2f && _outV > 0) _odoRaw += _outV * 1.03f * dt;   // [v26.2] raw (unscaled) distance for the speed check
++#endif
+ #if V25_US_FWD_GATE
+-  if (_v25Gap < 9.0f && dt > 0 && dt < 0.2f) { _v25Gap -= _outV * 1.03f * dt; if (_v25Gap > 1.0f || _st == MANUAL) _v25Gap = 9.9f; }
++  if (_v25Gap < 9.0f && dt > 0 && dt < 0.2f) { _v25Gap -= _outV * 1.03f * _ks() * dt; if (_v25Gap > 1.0f || _st == MANUAL) _v25Gap = 9.9f; }
+ #endif
+   const bool odomConfirmed = (!_a1OdoGate || _a1MotionOk) && (!_hpOdoGate || _hpMotionOk); // [v21 TASK A] no command-only distance during stalled creep
+   if (a1Pole && odomConfirmed && dt > 0 && dt < 0.2f) {                          // [v20_A1] world odometry: forward, reverse, manual
+-    const float d = (_a1HostV > -9.0f ? _a1HostV : _outV) * 1.03f * dt, h = _prevYaw * DEG_TO_RAD;
++    const float d = (_a1HostV > -9.0f ? _a1HostV : _outV * _ks()) * 1.03f * dt, h = _prevYaw * DEG_TO_RAD;
+     _a1X += d * cosf(h); _a1Y += d * sinf(h);
+   }
+   if ((fabsf(l) > 0.02f || fabsf(r) > 0.02f) && dt > 0 && dt < 0.2f) {
+@@ -2626,10 +2776,10 @@
+   }
+   // [Arjun] v13 (D5 review 2): travel during a bypass pivot is not leg distance (Campus12 137-151 s: +2.4 m on leg 2)
+ #if V24_SIGNED_ODO   // [v24] reverse turn pieces in Open Sea give distance back (sim seed 4: back/forward pieces counted 50 m after 27 m)
+-  if (_leg == 2 && _outV < 0 && odomConfirmed && dt > 0 && dt < 0.2f) _dist2 = fmaxf(0.0f, _dist2 + _outV * 1.03f * dt * cosf(wrap180(_prevYaw - _base) * DEG_TO_RAD));
++  if (_leg == 2 && _outV < 0 && odomConfirmed && dt > 0 && dt < 0.2f) _dist2 = fmaxf(0.0f, _dist2 + _outV * 1.03f * _ks() * dt * cosf(wrap180(_prevYaw - _base) * DEG_TO_RAD));
+ #endif
+   if (_outV > 0 && odomConfirmed && dt > 0 && dt < 0.2f && !(_st == T1_TURN && _turnNo == 11 && _tk != TK_SHIFT)) {
+-    const float d = _outV * 1.03f * dt * (_caDrv ? _caCos : 1.0f);   // [v26 CA] curving: only the part along the route
++    const float d = _outV * 1.03f * _ks() * dt * (_caDrv ? _caCos : 1.0f);   // [v26 CA] curving: only the part along the route
+ #if V24_SIGNED_ODO
+     if (_leg == 2) _dist2 += _st == L2_GO ? d * cosf(wrap180(_prevYaw - _base) * DEG_TO_RAD) : d; else _dist += d;   // [v24] along the path only
+ #else
+@@ -2638,14 +2788,14 @@
+     if (_st == T1_TURN && (_tk == TK_SHIFT || _tk == TK_BLEND || _tk == TK_CURVE)) _tShiftD += d;
+     if (_st == T1_TURN && _turnNo == 3) _t3Fx += d * cosf(wrap180(_t3YawNow - _t3Yaw0) * DEG_TO_RAD);   // [v20 A4 r2]
+   }
+-  if (_outV < 0 && dt > 0 && dt < 0.2f && _st == T1_TURN && _turnNo == 3) _t3Fx += _outV * 1.03f * dt * cosf(wrap180(_t3YawNow - _t3Yaw0) * DEG_TO_RAD);   // [v20 A4 r2] reversing takes it back
+-  if (_outV < 0 && dt > 0 && dt < 0.2f && _st == T1_TURN && (_tk == TK_SHIFT || _tk == TK_BLEND || _tk == TK_CURVE)) _tShiftD += -_outV * 1.03f * dt;   // v10.3 backwards shift
++  if (_outV < 0 && dt > 0 && dt < 0.2f && _st == T1_TURN && _turnNo == 3) _t3Fx += _outV * 1.03f * _ks() * dt * cosf(wrap180(_t3YawNow - _t3Yaw0) * DEG_TO_RAD);   // [v20 A4 r2] reversing takes it back
++  if (_outV < 0 && dt > 0 && dt < 0.2f && _st == T1_TURN && (_tk == TK_SHIFT || _tk == TK_BLEND || _tk == TK_CURVE)) _tShiftD += -_outV * 1.03f * _ks() * dt;   // v10.3 backwards shift
+ #ifndef T1_NETDIST
+ #define T1_NETDIST 1
+ #endif
+   // [v16.1] a reverse piece of a car-like turn takes its travel back off the leg distance (it was only ever added: T1 seed 4
+   // made 8 heading realigns on leg 1 = +3.9 m of phantom distance -> T1 turned 2.7 m early, into the cobbles)
+-  if (T1_NETDIST && _leg == 1 && _outV < 0 && dt > 0 && dt < 0.2f && _st == T1_TURN && _tk == TK_CURVE && _turnNo == 9) _dist = fmaxf(0.0f, _dist + _outV * 1.03f * dt);   // leg 1 realigns only (the T1 distance)
++  if (T1_NETDIST && _leg == 1 && _outV < 0 && dt > 0 && dt < 0.2f && _st == T1_TURN && _tk == TK_CURVE && _turnNo == 9) _dist = fmaxf(0.0f, _dist + _outV * 1.03f * _ks() * dt);   // leg 1 realigns only (the T1 distance)
+   _a1OdoGate = false;
+   _hpOdoGate = false;
+ }
+@@ -2699,6 +2849,20 @@
+   }
+   const bool level = now - _levelMs >= 1000;
+   _motion(s, now);
++#if V26_ODO_FIX
++  _odoLearn(s, now);   // [v26.2]
++#endif
++#if V26_TRIM_WARN
++  { // [v26.2] WHEEL CHECK. mis_001 drove the whole route at left 0.10 / right 0.34 = one wheel gets 3.4x the other to go
++    // straight. That is a mechanical problem (tyre, motor, wrong BOX_NO / trim in RoverTrim.h) the software can only hide.
++    const bool st = (_st == L1_FOLLOW || _st == L2_GO || _st == L3_FOLLOW || _st == L4_FOLLOW) && !_caDrv && _outL > 0.03f && _outR > 0.03f;
++    if (st && dt > 0 && dt < 0.2f && fabsf(_outL - _outR) > 0.40f * (_outL + _outR)) _trimBadS += dt; else if (st) _trimBadS = fmaxf(0.0f, _trimBadS - dt);
++    if (!_trimWarned && _trimBadS > 8.0f) {
++      _trimWarned = true;
++      Serial.printf("[v26.2] WHEEL WARNING: straight driving needs L %.2f / R %.2f - check the weak wheel and BOX_NO / RoverTrim.h\n", _outL, _outR);
++    }
++  }
++#endif
+ 
+   // ---- commands from the page
+   const uint8_t c = _cmd; _cmd = C_NONE;
+@@ -2727,15 +2891,15 @@
+     else if (!s.imuOk() || !s.lidarOk()) strlcpy(_msg, "Not started: IMU / LiDAR not ready", sizeof(_msg));
+     else if (!w.ok || fabsf(w.angleDeg) > 20 || (_frontM < (T1_GAPSTART ? 0.6f : 1.0f) && !soPassNow)) {   // [v16] campus15: a wall right ahead = not lined up; [v16b] unless the orient just found the longest wall on the left (else orient -> start -> orient loops forever)
+       if (startShift && !_soOn) {                                       // v10.3: not parallel on the left -> find the wall and turn
+-        _soOn = true; _soN = 0; _soRound = 0; _soFar = false; _soT0 = _soMs = now;
++        _soOn = true; _soN = 0; _soRound = 0; _soFar = false; _soT0 = _soMs = now; _soLostN = 0; _soProgMs = 0;   // [v26.3] + lost / progress counters
+         if (_log && !_log->active()) _log->start();                     // the log records the orient too
+         strlcpy(_msg, "start: looking for the B wall (standing still)", sizeof(_msg));
+       } else strlcpy(_msg, "Not started: no wall on the LEFT (place the rover parallel to the B wall)", sizeof(_msg));
+     } else {
+       _dSet = clampf(w.distM, 0.8f, 1.6f);                              // v10.3: leg 1 wall distance 0.8-1.6 m (all 11 good starts: 0.98-1.59 m = unchanged; placed further away it closes in)
+       _wallDir = wrap180(s.yawDeg() + w.angleDeg); _wall = w; _wallOk = true; _wyN = _wyI = 0;
+-      _tgt = _wallDir; _dist = _dist2 = 0; _leg = 1; _escN = 0; _poleUsed = false; _ihAsk = false; _poleMs = 0; _aStep = 0; _poleFound = false; _pcN = 0; _pdWallMs = 0; _a1Reset(); _arReset(); _pePh = _peN = 0; _peRefMs = _peNearMs = 0; _odX = _odY = 0; _odD = _dist; _ihTurnOn = false;   /* [v16.1] */ _pillarsN = 0; _pillarNear = false; _lastPillarM = -9; _rightOpenFrom = -1;
+-      _crabEst = 0; _crabN = 0; _cN = _cI = 0; _nextCrabM = 0; _askAt = turnAtM; _pitch0 = s.pitchDeg(); _pitchLp = s.pitchDeg(); _boost = 0; _tpTurn = _aimOn = false; _tpClear = 0; _tpEN = 0; _structReset();
++      _tgt = _wallDir; _dist = _dist2 = 0; _l2Extra = 0; _l2MaxN = 0; _leg = 1; _escN = 0; _poleUsed = false; _ihAsk = false; _poleMs = 0; _aStep = 0; _poleFound = false; _pcN = 0; _pdWallMs = 0; _a1Reset(); _arReset(); _pePh = _peN = 0; _peRefMs = _peNearMs = 0; _odX = _odY = 0; _odD = _dist; _ihTurnOn = false;   /* [v16.1] */ _pillarsN = 0; _pillarNear = false; _lastPillarM = -9; _rightOpenFrom = -1;
++      _crabEst = 0; _crabN = 0; _cN = _cI = 0; _nextCrabM = 0; _askAt = turnAtM; _pitch0 = s.pitchDeg(); _pitchDrift = false; _pitchLp = s.pitchDeg(); _boost = 0; _tpTurn = _aimOn = false; _tpClear = 0; _tpEN = 0; _structReset();
+       _wallGoodMs = now; _acqN = _jumpN = 0; _dSetPending = false; _rlMs = 0;
+       _drift1.reset(); _t1At = _t1Skip = -1; _t1Back = 0;   // [v14.1]
+       _ds.start(yaw, now); _ds.setTarget(_tgt);
+@@ -2808,7 +2972,7 @@
+   } else if (c == C_KHERE && (_st == MANUAL || _st == PAUSED || _st == IDLE || _st == DONE || _st == END_ASK)) {
+     // [Ghanshyam] v12.7 "Start along Building K HERE": the rover stands beside the steps, facing along Building K (phase 5 from here)
+     if ((_st == IDLE || _st == DONE) && _log) _log->start();
+-    _pitch0 = s.pitchDeg(); _turnTgt = yaw; _startLeg4(s); _xStart(5, yaw); _khere = true; _aStep = 2;   // [v17C] arming from 1 m
++    _pitch0 = s.pitchDeg(); _pitchDrift = false; _turnTgt = yaw; _startLeg4(s); _xStart(5, yaw); _khere = true; _aStep = 2;   // [v17C] arming from 1 m
+     strlcpy(_msg, "started here: along Building K to the wall ahead", sizeof(_msg));
+   }
+ #endif
+@@ -3025,7 +3189,7 @@
+       //   then pivot PARALLEL to the board (if > 3 deg off) -> heading locked -> open sea.
+       // No board within 4 m / 30 s -> open sea on the B-perpendicular heading (as v3).
+       const bool orienting = _apOn && _apPh >= 10;                     // standing still / pivoting in place: no hold (placed next to a wall)
+-      if (!orienting && (_frontM < 0.45f || _corner(s))) { emergency = true; _prev = L2_ALIGN; if (_log) _log->event(MissionLog::EV_HOLD); _go(HOLD); break; }
++      if (!orienting && (_frontM < 0.45f || _corner(s))) { emergency = !V26_SOFT_STOP || _frontM < 0.35f || _frontM >= 0.45f; _prev = L2_ALIGN;   /* [v26.3] hard ramp only < 0.35 m or a corner stop (front >= 0.45 = it was the corner guard) */ if (_log) _log->event(MissionLog::EV_HOLD); _go(HOLD); break; }
+       if (!orienting && _bp != 2 && _near(holdM, now)) { _prev = L2_ALIGN; if (_log) _log->event(MissionLog::EV_HOLD); _go(HOLD); break; }
+       if (_apOn) { _alignStart(s, now, l, r); break; }                // v10.3 start alignment
+       if (_bp == 0) {
+@@ -3120,10 +3284,10 @@
+         if (sideOnly) _nearOn = false;               // the hold timer restarts when the lane is really blocked
+         if (sideOnly && now - _sbMsgMs > 2000) { _sbMsgMs = now; strlcpy(_msg, "board close on the right - easing left, not an obstacle", sizeof(_msg)); }
+       } else _sbRight = false;
+-      if (_frontM < 0.45f || (!sideOnly && _corner(s))) { emergency = true; if (_log) _log->event(MissionLog::EV_HOLD); _prev = L2_GO; _go(HOLD); break; }
++      if (_frontM < 0.45f || (!sideOnly && _corner(s))) { emergency = !V26_SOFT_STOP || _frontM < 0.35f || _frontM >= 0.45f; if (_log) _log->event(MissionLog::EV_HOLD); _prev = L2_GO; _go(HOLD); break; }   // [v26.3] hard ramp only < 0.35 m or a corner stop (front >= 0.45 = it was the corner guard)
+ #else
+       const bool sideOnly = false;
+-      if (_frontM < 0.45f || _corner(s)) { emergency = true; if (_log) _log->event(MissionLog::EV_HOLD); _prev = L2_GO; _go(HOLD); break; }
++      if (_frontM < 0.45f || _corner(s)) { emergency = !V26_SOFT_STOP || _frontM < 0.35f || _frontM >= 0.45f; if (_log) _log->event(MissionLog::EV_HOLD); _prev = L2_GO; _go(HOLD); break; }   // [v26.3] hard ramp only < 0.35 m or a corner stop (front >= 0.45 = it was the corner guard)
+ #endif
+       // end wall: after 70 % of the open sea, LEVEL for 1 s (campus_2: kerb bump +9 deg -> ground at 1.3 m = fake wall)
+       // v10: leaky counter (+2 per good 250 ms tick, -1 per bad one, trigger at 6): rain / snow dropouts no longer reset it
+@@ -3134,7 +3298,23 @@
+       }
+       if (_endCnt >= 6) { _endCnt = 0; _endWall(s); break; }
+       if (!(V24_SEA_BOARD_SIDE && sideOnly) && !(V26_CURVE_AVOID && _caPassOk(s)) && _near(pastStore ? holdM * 0.6f : seaHoldM, now)) { _prev = L2_GO; if (_log) _log->event(MissionLog::EV_HOLD); _go(HOLD); break; }   // [v26 CA] no hold while curving past it
++#if V26_L2_END_SEEK
++      // [v26.2] Open Sea max distance. mis_001: counted 50 m with the end wall still 2.4 m ahead -> L2_MAX -> recovery ->
++      // back on L2_GO with the distance still > max -> L2_MAX again (4 times in 25 s) -> STOP. Now:
++      //  - a flat wall ahead within leg2SeekM (5 m): keep driving to it (the end-wall rule then ends the leg); up to +12 m
++      //  - otherwise one recovery try, then 3 m of grace before the next check (no instant repeat)
++      if (!V24_LM_CP && _dist2 > leg2MaxM + _l2Extra) {
++        if (_l2Extra < 12.0f && _frontM < leg2SeekM && _frontWallWide(s, leg2SeekM)) { _l2Extra = _dist2 - leg2MaxM + 0.5f; strlcpy(_msg, "Open Sea: max distance, end wall in sight - driving on to it", sizeof(_msg)); }
++        else {
++          if (_log) _log->event(MissionLog::EV_L2_MAX);
++          _l2MaxN++; _l2Extra = _dist2 - leg2MaxM + 3.0f;
++          if (_l2MaxN <= 3 && _arTry(AR_L2_END, "Open Sea end landmark missing", s, now)) { l = r = 0; break; }
++          _ask(END_ASK, "Maximum open-sea distance driven, no end wall seen."); break;
++        }
++      }
++#else
+       if (!V24_LM_CP && _dist2 > leg2MaxM) { if (_log) _log->event(MissionLog::EV_L2_MAX); if (_arTry(AR_L2_END, "Open Sea end landmark missing", s, now)) { l = r = 0; break; } _ask(END_ASK, "Maximum open-sea distance driven, no end wall seen."); break; }   // [v23.4] auto recovery
++#endif
+       // REFERENCES (v6 corridor). First match wins:
+       //   4 LEFT ROW (trees/stakes/posts, 10-26 m, 4.5-8.5 m away): parallel + keep rowOffsetM -> heading AND side
+       //   5 LEFT BUILDING (26-40 m): parallel + keep bldOffsetM                -> heading AND side position
+@@ -3480,10 +3660,27 @@
+ #if V25_US_FWD_GATE
+   { const int a = _usHist[0], b = _usHist[1], c = _usHist[2];
+     const int lo = min(a, min(b, c)), hi = max(a, max(b, c));
++#if V26_LIDAR_FIRST
++    if (_usConfirm && _usConfLo < 40) _v25Gap = fminf(_v25Gap, _usConfLo / 100.0f);   // [v26.2] only a CONFIRMED ultrasonic object (see _front)
++#else
+     if (lo > 2 && hi < 40 && hi - lo <= 12) _v25Gap = fminf(_v25Gap, lo / 100.0f);
++#endif
+     else if (lo > 60) _v25Gap = 9.9f; }   // [v25] front clear again -> release (a latched gate deadlocked at the I pole / end board in the full sim; a stricter release brought the end-board deadlock back)   // [v25] front clear again -> release (a latched gate deadlocked at the I pole / end board in the full sim)
+   if (_st != MANUAL && _leg <= 3 && l + r > 0.005f && _v25Gap < 0.40f) l = r = 0;   // leg 4 (pole / K / H park) has its own close-range logic
+ #endif
++#if V26_LIDAR_FIRST
++  if (_st != MANUAL && _leg <= 3 && l > 0 && r > 0 && now < _usSlowUntil) { l *= 0.5f; r *= 0.5f; }   // [v26.2] ultrasonic SUSPECT: half speed while it is checked
++#endif
++#if V26_SOFT_STOP
++  // [v26.3] SMOOTH BRAKING. v26.2 drove at full cruise speed up to the hold distance and then ramped to 0 (0.3/s, or 0.8/s
++  // = "emergency" at < 0.45 m): it felt like a sudden brake. Now the speed already goes down while closing in: full speed
++  // above slowFromM (1.6 m), linear down to slowMinK (55 %) at 0.6 m. The stop itself then starts from a low speed.
++  // Legs 1-3 straight driving only (not while curving round: curve avoid has its own 0.20; not leg 4: ramp / pole / park).
++  if ((_st == L1_FOLLOW || _st == L2_GO || _st == L3_FOLLOW) && !_caDrv && l > 0 && r > 0 && _frontM < slowFromM) {
++    const float k = clampf(slowMinK + (1.0f - slowMinK) * (_frontM - 0.6f) / fmaxf(0.2f, slowFromM - 0.6f), slowMinK, 1.0f);
++    l *= k; r *= k;
++  }
++#endif
+   if (wheelFloorNow()) _wheelRule(l, r);   // [v23.3] after the I pole only   [v21 C1/TASK A] every driving output, including manual, obeys same-sign inner-wheel floor
+   if (safeOn && _sfSlow && _st != MANUAL) {          // [v20 A3] 12 deg: slow down; a driving wheel keeps >= 0.05 (all wheels drive)
+     auto sl = [&](float v) { if (v == 0) return 0.0f; const float w = v * safeSlowK; return fabsf(w) < 0.05f ? (v > 0 ? 0.05f : -0.05f) : w; };
+@@ -3662,6 +3859,7 @@
+   j += "\",\"leg\":"; j += _leg;
+   j += ",\"tap\":["; j += tapPh; j += ','; j += tapN; j += ','; j += tapLeft; j += ','; j += String(tapG, 1); j += ','; j += String(tapPk, 1); j += ','; j += String(tapThr, 1); j += ']';   // [v19_T]
+   j += ",\"ca\":["; j += (int)_ca.mode(); j += ','; j += String(_ca.nearM(), 2); j += ','; j += String(_ca.outRel(), 0); j += ','; j += String(_caBoost[0], 2); j += ','; j += String(_caBoost[1], 2); j += ']';   // [v26 CA] mode, m ahead, bend, turn gain R/L
++  j += ",\"v262\":["; j += String(_ks(), 2); j += ','; j += (int)_odoN; j += ','; j += (int)_pitchDrift; j += ','; j += (int)_trimWarned; j += ','; j += (int)_usConfirm; j += ','; j += String(_l2Extra, 1); j += ']';   // [v26.2] distance scale, samples, pitch re-levelled, wheel warning, ultrasonic confirmed, Open Sea extra m
+   j += ",\"msg\":\""; jsonEsc(j, _msg);
+   j += "\",\"q\":\""; jsonEsc(j, (_st == T1_ASK || _st == END_ASK) ? _q : ((_ihAsk && _st == HOLD) ? (_poleFound ? "Block I pole found - continue I -> K -> H?" : "At Block I and waiting. Continue the I -> K -> H route?") : ""));
+   j += "\",\"ihask\":\""; j += (_leg == 4 && !_poleUsed && (_ihAsk || _st == MANUAL || _st == PAUSED)) ? "1" : "0";
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -84,7 +84,7 @@
+   snprintf(boxSsid, sizeof(boxSsid), "CAS-Box-%02d", BOX_ID);
+   snprintf(boxPassword, sizeof(boxPassword), "CASbox%02d", BOX_ID);
+   const uint8_t channel = (BOX_ID % 2) ? 1 : 11;
+-  hmi.setTitle(String(TEAM_NAME " - CAS Box ") + BOX_ID + " - mission v26");   // [v26 CA] TeamXB4: TEAM_NAME from platformio.ini
++  hmi.setTitle(String(TEAM_NAME " - CAS Box ") + BOX_ID + " - mission v26.3");   // [v26 CA] [v26.2] [v26.3] TeamXB4: TEAM_NAME from platformio.ini
+   hmi.enableDrivePad(MAX_SPEED);                 // limits /drive (manual buttons)
+   hmi.setCustomPageGz(kMissionPageMinGz, kMissionPageMinGzLen);   // [v20_A12] race page at "/"
+   WiFi.mode(WIFI_AP);
+@@ -96,8 +96,16 @@
+   mlog.begin(hmi.server());
+   mission.begin(hmi.server(), &mlog);
+   rcal.begin(); if (rcal.valid()) mission.applyCal(rcal.rec().trim, rcal.rec().crab);   // [v25] stored values, else compile defaults
++#if V26_ODO_FIX
++  { Preferences p; p.begin("v26odo", true); for (uint8_t i = 1; i <= 4; i++) { char k[4] = {'s', (char)('0' + i), 0}; mission.setLegScale(i, p.getFloat(k, 1.0f)); } p.end();   // [v26.3] speed factor per leg from earlier runs
++    Serial.printf("[odo] leg speed factors from flash: %.2f %.2f %.2f %.2f\n", mission.legScaleOf(1), mission.legScaleOf(2), mission.legScaleOf(3), mission.legScaleOf(4)); }
++#endif
+   hmi.server()->on("/cal", HTTP_GET, [](AsyncWebServerRequest* q) {           // [v25] show / reset (= recalibrate on the next leg 1)
+-    if (q->hasParam("reset")) rcal.reset();
++    if (q->hasParam("reset")) { rcal.reset();
++#if V26_ODO_FIX
++      { Preferences p; p.begin("v26odo", false); p.clear(); p.end(); for (uint8_t i = 1; i <= 4; i++) mission.setLegScale(i, 1.0f); }   // [v26.3] also forget the speed factors
++#endif
++    }
+     q->send(200, "application/json", rcal.json()); });
+   hmi.server()->on("/mission", HTTP_GET, [](AsyncWebServerRequest* q) {      // TeamXB4: test page
+     q->send(200, "text/html; charset=utf-8", (const uint8_t*)kTestPage, strlen_P(kTestPage)); });
+@@ -119,6 +127,14 @@
+   sensors.update();
+   { static uint8_t calLeg = 0; const uint8_t lg = mission.leg();                 // [v25] leg 1 -> 2 (Open Sea entry): store calibration
+     if (calLeg == 1 && lg == 2) rcal.leg1End(mission.calTrimTotal(), mission.calLearned(), mission.calCrab(), mission.calCrabN(), mission.calDriveS(), mission.calPitch0());
++#if V26_ODO_FIX
++    if (calLeg != lg && calLeg >= 1 && calLeg <= 4) {   // [v26.3] leg finished: keep its learned speed factor for the next runs (only if it changed)
++      static float saved[5] = {-1, -1, -1, -1, -1};
++      const float k = mission.legScaleOf(calLeg);
++      if (fabsf(k - saved[calLeg]) > 0.01f) { Preferences p; p.begin("v26odo", false); char key[4] = {'s', (char)('0' + calLeg), 0}; p.putFloat(key, k); p.end(); saved[calLeg] = k;
++        Serial.printf("[odo] leg %u speed factor %.2f saved\n", calLeg, k); }
++    }
++#endif
+     calLeg = lg; }
+ 
+   float padL, padR; uint32_t age;
+--- a/docs/V26_2_FIXES.md
++++ b/docs/V26_2_FIXES.md
+@@ -0,0 +1,35 @@
++# vinay_XB4 v26.2 – LiDAR-first detection + fixes from log mis_001 (11.12.2026)
++
++Every changed line is marked `[v26.2]`. Each fix has its own switch in `src/RouteMission.h`
++(set to 0 = exactly v26.1 for that part).
++
++| Switch | What it does | Seen in mis_001 |
++|---|---|---|
++| `V26_LIDAR_FIRST` | The LiDAR is the obstacle sensor. The front ultrasonic stops the rover only for what the LiDAR cannot see (< 0.35 m or below its 0.25 m beam), and only when it is sure | 3 false holds (208 s, 455 s, 504 s) with the LiDAR clear |
++| `V26_ODO_FIX` | Leg distance is multiplied by the real speed that the LiDAR measures (wall ahead / behind) | Rover drove at ~0.55 of the assumed speed → T1 4 m late, Open Sea "ran out" |
++| `V26_L2_END_SEEK` | Open Sea max distance: if the end wall is in sight, drive on to it; never loop | 4 × L2_MAX → recovery → L2_MAX … → STOP pressed |
++| `V26_PITCH_CHECK` | Nose-down pitch with the LiDAR beam not touching the ground = IMU drift → re-level | Pitch −4…−14° for 136 s on flat ground; curve avoid was off the whole time |
++| `V26_TRIM_WARN` | Warning (serial + status) when one wheel needs > 2.3× the other | L 0.10 / R 0.34 the whole run |
++
++## Ultrasonic rule (V26_LIDAR_FIRST)
++* **Confirm → stop**: 4 readings in a row (1 s) below `usLowCm` (35 cm), spread ≤ 15 cm, not on a slope;
++  or a reading < 45 cm that the LiDAR agrees with (LiDAR ±24° within reading + 20 cm);
++  or 2 readings below 11 cm (about to touch).
++* **Suspect → half speed** for 1.5 s: a reading below 45 cm right after one below 60 cm (mis_001: 8 % of the driving time at half speed).
++* The v25 forward gate and the turn `US_BLOCK` use the same rule (turn: alone only below `usAloneCm` = 22 cm).
++* Body lane: LiDAR beams 20–28° out also count when the point is inside the body lane (±0.18 m) and closer than 0.6 m.
++
++## Page / URL keys (CAS_FULL_DASH build)
++`lanehold=0/1`, `lanehalf=0.18`, `usalone=22`, `uslow=35`, `odofix=0/1`, `odoscale=0.55` (start value, e.g. from a log),
++`l2seek=5`. Status JSON: `"v262":[distance scale, samples, pitch re-levelled, wheel warning, ultrasonic confirmed, Open Sea extra m]`.
++
++## Not fixable in software – please check
++1. **Weak wheel**: L 0.10 / R 0.34 to drive straight. The RIGHT side needs 3.4x the power of the left (trim = +0.55: left = v(1-t), right = v(1+t)) - check the RIGHT motor(s), tyre, gearbox, cable. [corrected in v26.3; v26.2 said left]
++2. **BOX_NO**: `platformio.ini` builds `BOX_NO=4` (start trim −0.046). If this is rover 7, set `BOX_NO=7` (+0.25).
++3. **IMU**: the pitch drift comes from the BNO055. Mount it firmly, away from the motors; check its calibration.
++
++## Field test list
++1. Corridor with a box 25 cm high in the path → stops (LiDAR); a 10 cm high brick → slows, then stops at ~15 cm.
++2. Drive on grass with nothing ahead → no holds (the ultrasonic floor echo must not stop it).
++3. Look at `"v262"[0]` after leg 2: should settle at the rover's real speed factor (mis_001: ~0.55).
++4. Open Sea with the end wall placed 5 m beyond the counted max → it must drive on to the wall.
+--- a/docs/V26_3_FIXES.md
++++ b/docs/V26_3_FIXES.md
+@@ -0,0 +1,26 @@
++# vinay_XB4 v26.3 – fixes for the team test of 11.12.2026 (Ismail, Ashwin, Vinay)
++
++Every changed line is marked `[v26.3]`. Each part has a switch in `src/RouteMission.h` (0 = v26.2 for that part).
++v26.2 (LiDAR-first detection, speed check, Open Sea loop, pitch check, wheel warning) is included – see V26_2_FIXES.md.
++
++| # | Team finding | Flaw found in the code | Change (switch) |
++|---|---|---|---|
++| 1 | Random start not always successful | (a) one unclear look after a turn = "Not started" although the wall was found the round before; (b) after a turn it wanted <= 8 deg, but the turn releases up to 7 deg early (coasting) -> extra slow rounds; (c) hard 120 s limit cuts off a slow but working car-like turn (mis_002: "not done after 2 min") | (a) look 2 more times; (b) <= 10 deg after a turn is enough (the start accepts 20); (c) limit grows to 200 s while the turn makes progress (`V26_START_FIX`) |
++| 2 | First run does not enter the Open Sea by itself | (a) T1 and all Open Sea checks use the COUNTED distance (command x 1.03 m/s), the rover drives ~0.55 of that; (b) without a stored calibration the rover starts with trim -0.046 although it needs ~+0.5: leg 1 of the first run is driven with the wrong trim | (a) speed factor per leg, learned with the LiDAR and kept in flash for the next runs; (b) optional `-D TRIM_START=0.50` in platformio.ini |
++| 3 | Braking feels like an immediate stop | full cruise speed up to the hold distance, then a ramp to 0; at < 0.45 m the HARD ramp (0.8/s) | slow down from 1.6 m to 55 % at 0.6 m; hard ramp only < 0.35 m or a corner stop (`V26_SOFT_STOP`) |
++| 4 | IMU drifts in the Open Sea | (a) pitch drift -14 deg switched curve avoidance off (fixed in v26.2); (b) the Open Sea heading references (rear wall 2-14 m, rows 26-40 m, end wall) use COUNTED distance windows -> with the wrong distance they look at the wrong place | (b) the per-leg speed factor from flash puts the windows in the right place from the start of leg 2 |
++| 5 | Ultrasonic stops for nothing | (v26.2) | LiDAR-first rule, see V26_2_FIXES.md |
++| 6 | More power on the ramp, normal after | 0.30 until "ramp seen" (1 s), then 0.35 until the DOOR (also on the flat top) | `rampPow` 0.42 while the nose is up > 2.5 deg (0.5 s), normal again when level < 1.5 deg for 1 s (`V26_RAMP_POWER`) |
++
++## Page / URL keys (CAS_FULL_DASH build)
++`slowfrom=1.6` (m), `slowmin=0.55`, `rampp=0.42`, `odoscale=0.55` (sets every leg). `/cal?reset=1` also forgets the speed factors.
++
++## Correction to v26.2
++The weak side is the RIGHT side (it needs 3.4x the power of the left: trim +0.55, left = v(1-t), right = v(1+t)).
++
++## Field test list
++1. Random start from 4 poses (wall left / right / behind / ahead), 2 m from the B wall: every one must start by itself.
++2. First run after `/cal?reset=1` with `TRIM_START=0.50`: leg 1 straight, T1 by itself.
++3. Walk in front of the rover in the corridor: it must slow down from ~1.6 m and stop softly.
++4. Ramp: speed goes up on the slope and back to normal on the flat top (watch the page speed).
++5. After 2 runs read the serial line `[odo] leg speed factors from flash`.

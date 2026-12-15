@@ -1,3 +1,30 @@
+// =====================================================================================================================
+// TeamXB4 CHANGES - Shebil Antony (kit 04), on Arjun's v25 code. Search the tag to find each change in the code.
+//   Fix 1 (11 Dec)  [XB4 Test2 fix]  Open Sea auto recovery drives +4 m per try instead of failing again at 50 m (Test 2).
+//   Fix 2 (12 Dec)  [XB4 12Dec]      Random start check (XB4_START_CHECK): long wall on the right at START -> orient first;
+//                                    wall lost < 3 m -> stand and orient again (max 2x); leg-1 corner-stop loop -> back off.
+//                                    (The START check and the 3 m re-check are replaced by Fix 12; the corner-stop part stays.)
+//   Fix 3 (12 Dec)  [XB4 12Dec]      Ramp at Block I (XB4_RAMP_SHIFT): opening off to the side -> back 1.5 m, shift sideways, realign.
+//   Fix 4 (12 Dec)  TestPage.h       CSV download button on the phone page (box .bin log converted in the phone).
+//   Fix 5 (12 Dec)  [XB4 12Dec]      Speed (XB4_SPEED): slope compensation + slow to 0.18 / 0.20 when something is within 2 m.
+//   Fix 6 (12 Dec)  [XB4 12Dec]      Open Sea ultrasonic creep (XB4_US_CREEP): front US alone, LiDAR clear -> creep 0.15, not stop.
+//   Fix 7 (14 Dec)  [XB4 14Dec]      Random start turn safety (XB4_START_TURN_SAFE, Prakash K-turn logic): forward pieces 0.40 m,
+//                                    net drift max 0.60 m forward / back, drop check, "Not started: no room" if it cannot turn.
+//   Fix 8 (15 Dec)  [XB4 Fix 8]      Open Sea heading (XB4_SEA_HEAD, Test 9): target kept within 3 deg of the leg-2 start heading
+//                                    (/mis/set?seatol=) + left side guard: LiDAR left < 1.5 m -> steer up to 6 deg right (?seaside=).
+//   Fix 9 (15 Dec)  [XB4 Fix 9]      Open Sea heading check: during the WHOLE Open Sea, > 5 deg off the start direction for 5 s ->
+//                                    car-like turn back onto it. Fix 1 made safer: the same check before each 4 m try at 50 m;
+//                                    max 2 tries (58 m), then stop: "wall E not found".
+//   Fix 10 (15 Dec) [XB4 Fix 10]     Random start turn: max 0.40 m forward (was 0.60 m) from where the rover was put down; max 0.60 m
+//                                    backward unchanged. Gives more room toward the ramp edge in front.
+//   Fix 11 (15 Dec) [XB4 Fix 11]     Ramp at Block I (XB4_RAIL_MID): the HANDRAILS lead (snow hides the steps). Corridor seen on 2 of 5
+//                                    scans -> the step gap no longer stops / steers; on the ramp: the middle between both sides.
+//                                    Phone: "ramp: handrails and steps agree" / "steps not seen, maybe snow - using handrails".
+//   Fix 12 (15 Dec) [XB4 Fix 12]     Random start (XB4_START_LONGEST): START always looks first (~2 s, 8 scans, longest wall >= 2 m
+//                                    within 4 m / 6 m, same line on 5 of 8 scans -> people / bench / bike ignored). Drives off only
+//                                    when the LONGEST wall is on its LEFT, else the start turn until it is. 3 m re-check of Fix 2 removed.
+// Status: Fix 1-7 compiled and run on the rover (Tests 2-9). Fix 8-12 compiled only - NOT yet tested on the rover.
+// =====================================================================================================================
 #include "RouteMission.h"
 
 static float wrap180(float a) { a = fmodf(a + 180.0f, 360.0f); if (a < 0) a += 360.0f; return a - 180.0f; }
@@ -55,6 +82,7 @@ bool RouteMission::begin(AsyncWebServer* server, MissionLog* log) {
     f("trim", seaTrimDeg, -8.0f, 8.0f); f("l4wall", leg4WallM, 0.5f, 2.5f); f("l3wall", leg3WallM, 0.4f, 1.5f);
     f("ninten", nearMinInten, 0.0f, 255.0f);
     f("kp", seaKp, 0.0f, 30.0f); f("ki", seaKi, 0.0f, 5.0f); f("kd", seaKd, 0.0f, 60.0f);
+    f("seatol", xbSeaTolDeg, 0.0f, 12.0f); f("seaside", xbSideM, 0.0f, 3.0f);   // [XB4 Fix 8]
     if (q->hasParam("rows")) useRows = q->getParam("rows")->value() == "1"; f("bside", boardSideM, 0.3f, 1.5f);
 #if CAS_FULL_DASH   // [v20_A12] flash: keys the page never sends (URL-only tuning); defaults already = field profile
     f("ebt", ebTarget, 0.5f, 2.0f);
@@ -188,6 +216,35 @@ float RouteMission::_front(const Sensors& s) {
     if (lo > 2 && hi < 45 && hi - lo <= 12) best = fminf(best, lo / 100.0f);
   }
 #endif
+#if XB4_US_CREEP
+  { // [XB4 12Dec] 12 Dec run 2: Open Sea stops at 23.5 m and 38.6 m from the FRONT ULTRASONIC only (35 cm) while the LiDAR was clear
+    // (5.9-8.5 m) - the beam hit the ground on a slope / after a bump. Open Sea only: ultrasonic alone + LiDAR clear (+-25 deg, 1.5 m)
+    // -> do not stop, creep at 0.15. Cleared within 0.5 m = ground -> normal speed. Below 30 cm twice and not going away, or still
+    // there after 0.5 m = a real low object -> stop as before (v25 rule). LiDAR stops (people) are unchanged.
+    float l25 = 9.9f;
+    if (s.lidarOk()) for (int k = -6; k <= 6; k++) {
+      const uint16_t c = s.lidarCm((uint8_t)((k + 2 * Sensors::kLidarPoints) % Sensors::kLidarPoints));
+      const float m = c / 100.0f;
+      if (c && m < l25 && m < rg - 0.30f) l25 = m;
+    }
+    const bool usLow = best < _lidarFront - 0.05f;             // the ultrasonic set the front distance
+    if (_leg == 2 && _st == L2_GO && usLow && s.lidarOk() && l25 >= 1.5f && _xbCr != 2) {
+      if (!_xbCr) {
+        _xbCr = 1; _xbCrD0 = _dist2;
+        if (_log) _log->event(MissionLog::EV_SPEED);
+        snprintf(_msg, sizeof(_msg), "front ultrasonic %d cm, LiDAR clear - creeping (ground?)", us);
+      }
+      const int u0 = _usHist[(_usHistI + 2) % 3], u1 = _usHist[(_usHistI + 1) % 3];   // newest, previous
+      const bool real = u0 > 2 && u0 < 30 && u1 > 2 && u1 < 30 && u0 <= u1 + 2;      // below 30 cm twice, not going away
+      if (real || _dist2 - _xbCrD0 > 0.5f) {
+        _xbCr = 2; strlcpy(_msg, "front ultrasonic: real low object - stopping", sizeof(_msg));   // stop as v25 (best stays)
+      } else best = _lidarFront;                               // creep on the LiDAR distance
+    } else if (!usLow) _xbCr = 0;                              // ultrasonic clear: normal speed
+  }
+#endif
+#if XB4_SPEED
+  if (best < 2.0f) _xbNear = true; else if (best > 2.3f) _xbNear = false;   // [XB4 12Dec] something within 2 m ahead (hysteresis 2.3 m)
+#endif
   return best;
 }
 
@@ -209,8 +266,22 @@ float RouteMission::_front(const Sensors& s) {
 static const uint8_t kSeq[] = {RouteMission::TK_PIVOT, RouteMission::TK_SWING, RouteMission::TK_SHIFT,
                                RouteMission::TK_PIVOT, RouteMission::TK_ARC, RouteMission::TK_SHIFT};
 
+// [XB4 14Dec] start turn: called when a car-like piece ends (and the next begins). A REVERSE piece that turned the rover by less
+// than 4 deg did not really move it (test 7: wall right behind / uphill: 16, 6, 3, 2 deg per 'metre') -> its travel is taken back
+// from the forward budget, so the forward pieces cannot creep on toward the edge. Forward pieces always count.
+void RouteMission::_xbSoPiece(float yaw) {
+#if XB4_START_TURN_SAFE
+  if (_turnNo != 10) return;
+  if (_kBack && fabsf(wrap180(yaw - _xbSoY0)) < 4.0f && _soNetFw < _xbSoN0) _soNetFw = _xbSoN0;
+  _xbSoY0 = yaw; _xbSoN0 = _soNetFw;
+#endif
+}
+
 void RouteMission::_tac(uint8_t t, const Sensors& s) {
   _tk = t; _tMs = _tWinMs = millis(); _tYaw = s.yawNowDeg(); _tShiftD = 0;
+#if XB4_START_TURN_SAFE
+  if (t == TK_CURVE && _turnNo == 10) { _xbSoY0 = _tYaw; _xbSoN0 = _soNetFw; }   // [XB4 14Dec] start turn: first piece
+#endif
   if (t == TK_ROLL) { _rollD = 0; _rollMs = _tMs; }             // [Ghanshyam] v12.6
 #if V17A_FIX
   if (t == TK_CURVE) { _rollD = fmaxf(curveD0, _t3R > 0 ? 0.0f : _kDl); _kRevUp = false; _rollMs = _tMs; _kBack = false; _kN = 0; _kStall = 0; _kWaitMs = 0; }   // v14; [v17A] learned lock (not for the wide T3 sweep)
@@ -237,6 +308,13 @@ void RouteMission::_clear(const Sensors& s, float& fwd, float& rear) const {
 bool RouteMission::_corner(const Sensors& s) {   // [v14.3] corner guard + log why
   if (!cornerGuard || _frontM < 0.45f || _arcFree(s, 0.0f, false)) return false;
   if (_log) _log->event(MissionLog::EV_CORNER_STOP);
+#if XB4_START_CHECK
+  if (_leg == 1) {                                                   // [XB4 12Dec] leg 1: corner stops on the same spot (+-0.5 m, 30 s)
+    const uint32_t t = millis();
+    if (!_xbCsN || t - _xbCsWin > 30000 || fabsf(_dist - _xbCsD) > 0.5f) { _xbCsWin = t; _xbCsN = 0; _xbCsD = _dist; }
+    if (_xbCsN < 255) _xbCsN++;
+  }
+#endif
   return true;
 }
 
@@ -440,11 +518,38 @@ bool RouteMission::_turn(const Sensors& s, float tgt, float& l, float& r) {
         if (usBlk && !_kUsWas && _log) _log->event(MissionLog::EV_US_BLOCK); _kUsWas = usBlk;
       }
       const bool lok = !curveUsCm || s.lidarOk();   // [v14.2]: no LiDAR frame = nothing is free
+#if XB4_START_TURN_SAFE
+      // [XB4 14Dec] RANDOM START (Prakash K-turn rules, own code): test 7 (14 Dec) - B wall 0.37 m behind, the reverse pieces did
+      // not move the rover, every 0.7 m forward piece did -> ~2 m toward the ramp edge. Now in the start turn: forward only while the
+      // rover is less than 0.6 m ahead of where it was put down, reverse only while less than 0.6 m behind it, and a far echo on the
+      // angled front ultrasonic (> 60 cm = the ground may fall away; flat ground reads 5-40 cm) blocks forward for 1 s.
+      bool xbFwd = true, xbBack = true;
+      if (_turnNo == 10) {
+        const int a = s.usCm(4);
+        if (a > 60 && a < Sensors::kUsMaxCm) _xbDropMs = now ? now : 1;
+        const bool drop = _xbDropMs && now - _xbDropMs < 1000;
+        xbFwd = _soNetFw < 0.40f && !drop;   // [XB4 Fix 10] forward budget 0.40 m (was 0.60); reverse stays 0.60 m
+        xbBack = _soNetM > -0.60f;
+        if (_soNetFw >= 0.40f && !_xbSoMsg) { _xbSoMsg = true; strlcpy(_msg, "start turn: 0.4 m forward used - turning with reverse pieces only", sizeof(_msg)); }   // [XB4 Fix 10]
+      }
+      const bool fArc = lok && !usBlk && xbFwd && _arcFree(s, d, false), bArc = lok && xbBack && _arcFree(s, d, true);
+#else
       const bool fArc = lok && !usBlk && _arcFree(s, d, false), bArc = lok && _arcFree(s, d, true);
+#endif
       const bool mayBack = curveBack && (_turnNo <= 3 || _turnNo == 10 || _turnNo == 14 || ((_turnNo == 5 || _turnNo == 6 || (_turnNo == 9 && _leg == 4)) && _aStep) || _turnNo == 15 ||   /* [v16.1] I->H turns may reverse like a car */  (_turnNo == 9 && _leg <= 3) || (AP_BACK && _turnNo == 8 && _apOn && (_apPh == 3 || _apPh == 11)));   // [v14.1]: realign pivots (9) on legs 1-3 too
       const bool backOk = mayBack && rear > curveRearM + 0.15f && bArc;
       if (_kWaitMs) {                                           // waiting for room
         l = r = 0;
+#if XB4_START_TURN_SAFE
+        if (_turnNo == 10 && now - _kWaitMs > 8000 && !(fArc && fwd >= curveFrontM + 0.10f) && !backOk) {   // [XB4 14Dec] no room either way
+          _kWaitMs = 0; _soOn = false; _go(IDLE);
+          strlcpy(_msg, "Not started: no room to turn here - move the rover ~1 m away from the wall / edge, then START", sizeof(_msg));
+          if (_log) _log->event(MissionLog::EV_TURN_ASK);
+          Serial.printf("[mission] %s\n", _msg);
+          return false;
+        }
+        if (_turnNo == 10 && ((fArc && fwd >= curveFrontM + 0.10f) || backOk)) _xbSoPiece(yaw);   // a new piece starts
+#endif
         if (fArc && fwd >= curveFrontM + 0.10f) { _kWaitMs = 0; if (_kBack && curveRestMs) { _kRestMs = now ? now : 1; } _kBack = false; _tWinMs = now; _tYaw = yaw; }
         else if (backOk) { _kWaitMs = 0; if (!_kBack && curveRestMs) { _kRestMs = now ? now : 1; } _kBack = true; _kRevUp = false; _tShiftD = 0; _tWinMs = now; _tYaw = yaw; }
         else if (now - _kWaitMs > 20000) { _kWaitMs = 0; if (curveUsCm) { l = r = 0; if (_arTry(AR_TURN_ROOM, "turn: no room", s, now)) return false; if (_log) _log->event(MissionLog::EV_TURN_ASK); _pause(AR_OLD("turn: no room either way for 20 s (obstacle?) - clear it, Resume")); return false; } stalled = true; break; }   // [v14.2]: never fall back to a pivot next to an obstacle
@@ -457,7 +562,11 @@ bool RouteMission::_turn(const Sensors& s, float tgt, float& l, float& r) {
       if (t3Free && v23Drive() && t3Long && _turnNo == 3 && !_kBack) flip = fwd < curveFrontM || !fArc;   // [v21 C6 user] ONE long sweep: no cobbles at T3 (only tactile strips at T1/T2) -> no drift guard; reverse only at a real block
 #endif   /* [v20 A4 r2] T3_LONG: long forward pieces, drift guard */   /* [v20 A4] T3 sweep: forward until the room / arc ends (reverse only at an obstacle) */   // [v16b] start orient: forward piece about as long as the reverse piece = turns in place, no drift off the wall   // short pieces = turn on the spot area, not a wide sweep
       if (flip && (_kBack ? !(fArc && fwd >= curveFrontM) : !backOk) && (_kBack || mayBack)) {   // the other way is blocked too
-        if (!_kWaitMs) { _kWaitMs = now ? now : 1; if (_log) _log->event(MissionLog::EV_CURVE_PIECE); strlcpy(_msg, "turning: no room either way - waiting, looking again", sizeof(_msg)); }
+        if (!_kWaitMs) { _kWaitMs = now ? now : 1; if (_log) _log->event(MissionLog::EV_CURVE_PIECE); strlcpy(_msg, "turning: no room either way - waiting, looking again", sizeof(_msg));
+#if XB4_START_TURN_SAFE
+          _xbSoPiece(yaw);                                          // [XB4 14Dec] the piece ended here
+#endif
+        }
         l = r = 0; return false;
       }
 #if V17A_FIX
@@ -510,6 +619,9 @@ bool RouteMission::_turn(const Sensors& s, float tgt, float& l, float& r) {
         if (++_kN > curveMaxN) { { l = r = 0; if (_arTry(AR_TURN, "turn gave up", s, now)) return false; if (_log) _log->event(MissionLog::EV_TURN_ASK); _pause(AR_OLD("turn: too many direction changes - turn it by hand, Resume")); return false; } stalled = true; break; }   // [v14.3] gentle mode: never a pivot fallback
 #if V17A_FIX
         if (_rollD >= curveOut - curveInMin - 0.01f && _rate * d < 0.8f * _cRate()) _kDl = curveOut - curveInMin;
+#if XB4_START_TURN_SAFE
+        _xbSoPiece(yaw);                                            // [XB4 14Dec] start turn: judge the piece that ends
+#endif
         _kBack = !_kBack; _kRevUp = false; _rollD = fmaxf(_rollD, fmaxf(curveD0, _kDl)); _tShiftD = 0; _tWinMs = now; _tYaw = yaw;
 #else
         _kBack = !_kBack; _rollD = fmaxf(_rollD, curveD0); _tShiftD = 0; _tWinMs = now; _tYaw = yaw;   // [v14.1]: keep the 'steering lock' like a car
@@ -592,6 +704,7 @@ void RouteMission::_startLeg2(const Sensors& s) {
   const float crabUse = _crabN >= 6 ? _crabEst : crabPriorDeg;
   _base = wrap180(_base - crabGain * crabUse);             // _base set by the caller (turn target or current heading)
   _tgt = _base;
+  _xbSeaH0 = _base; _xbSideOff = 0; _xbSideN = 0;          // [XB4 Fix 8] the Open Sea direction = heading at the leg-2 start
   _leg = 2; _dist2 = 0; _cp = _cpHit = _cpMiss = 0; _ebOn = false; _ebN = 0; _aimMs = 0;
   _refType = 0; _refKind = 0; _refN = _refI = 0; _refMs = 0; _rearSeen = _frontSeen = false; _lastMvT = _mvT; _ebOff = 0;
   _latOff = 0; _refOff = 0; _seaEi = 0; _rowSeen = _bldSeen = false;
@@ -2069,6 +2182,9 @@ void RouteMission::_l4Walk(const Sensors& s, uint32_t now) {
         if (_log) _log->event(MissionLog::EV_RAILING);
         snprintf(_msg, sizeof(_msg), "railing corridor %.1f m ahead (centre %.2f m %s) - steering in", _corrF, fabsf(_corrY), _corrY >= 0 ? "left" : "right");
         Serial.printf("[mission] %s\n", _msg);
+#if XB4_RAIL_MID
+        _xbRampMsg(-_corrY);                                        // [XB4 Fix 11] handrails found: do the steps agree? (+ = right)
+#endif
       }
     }
     if (_railN >= 3) {
@@ -2077,8 +2193,21 @@ void RouteMission::_l4Walk(const Sensors& s, uint32_t now) {
       if (_log) _log->event(MissionLog::EV_RAILING);
       snprintf(_msg, sizeof(_msg), "railing corridor: keeping %.2f m to the right railing", _railD);
       Serial.printf("[mission] %s\n", _msg);
+#if XB4_RAIL_MID
+      _xbRampMsg(leftWide ? 0.5f * (roff - leftD) : roff - 1.4f);   // [XB4 Fix 11] corridor centre beside the rover (+ = right)
+#endif
     }
   } else {
+    bool xbMid = false; float xbLeft = 0;                          // [XB4 Fix 11] left handrail / I wall beside the rover: corridor 1.8-3.6 m wide
+#if XB4_RAIL_MID
+    if (rail && roff <= 2.2f && !_l4Look) {
+      float la, lo; int ln;
+      if (LineRef::rowFit(s, 270, 50, 0.3f, 3.0f, 0.10f, 5, 1.0f, 0.5f, la, lo, ln) && lo < 0) {
+        const float d = dirOf(la, _railDir);
+        if (fabsf(wrap180(d - _railDir)) <= 15.0f && roff - lo >= 1.8f && roff - lo <= 3.6f) { xbMid = true; xbLeft = -lo; }
+      }
+    }
+#endif
     if (_l4Look && !_rampSeen && !_corrAheadOn) {                  // [v17B] look mode: the I wall on the left (doors = glass gaps: hold the direction)
       want = _railDir;
       if (LineRef::rowFit(s, 270, 50, 0.3f, 3.5f, 0.10f, 5, 1.0f, 0.5f, ang, off, n) && off < 0) {
@@ -2089,7 +2218,7 @@ void RouteMission::_l4Walk(const Sensors& s, uint32_t now) {
         }
       }
     } else if (_corrAheadOn && (_rampSeen || _dist > _corrEnd)) { _corrAheadOn = false; _gWaitOn = false; want = _railDir;   // [v17B] past the entrance: as the v12 corridor without a railing fit
-    } else if (_corrAheadOn && !(rail && roff <= 1.2f)) {          // [v17B] corridor seen ahead, railing not beside yet: aim at its centre
+    } else if (_corrAheadOn && !(rail && (roff <= 1.2f || xbMid))) {   // [v17B] corridor seen ahead, railing not beside yet: aim at its centre   // [XB4 Fix 11] xbMid
       float cy = 0, f0 = 0, w = 2.8f;
       if (_l4CorrAhead(s, wrap180(_railDir - yaw), cy, f0, w)) { _corrY += 0.3f * (cy - _corrY); _corrF = f0; _corrW = w; _corrEnd = _dist + f0 + 1.5f; _corrAge = 0; }
       else if (_corrAge < 255) _corrAge++;
@@ -2098,12 +2227,15 @@ void RouteMission::_l4Walk(const Sensors& s, uint32_t now) {
       const float clrR = 0.5f * _corrW - _corrY, clrL = 0.5f * _corrW + _corrY;   // the railing end / the facade corner beside the rover's line
       _gWaitOn = yl > 0 && yl <= 1.6f && (clrR < 0.3f || clrL < 0.45f || _corrAge > 2);   // step line close and not lined up with the corridor -> wait (as v10.3)
       if (_gWaitOn) return;
-    } else if (rail && roff <= 1.2f) {
+    } else if (rail && (roff <= 1.2f || xbMid)) {                   // [XB4 Fix 11] xbMid: both sides seen, the rover may be up to 2.2 m from the right rail
       if (_corrAheadOn) { _corrAheadOn = false; _gWaitOn = false; _railD = clampf(roff, 0.5f, 0.7f); }   // [v17B] in the corridor now
       _railOk = true; _railGoodMs = now;
       if (_corrFrom < 0) _corrFrom = _dist;
       _railDir = wrap180(_railDir + clampf(wrap180(rd - _railDir), -1.0f, 1.0f));
       want = wrap180(_railDir - clampf(10.0f * (roff - _railD), -8.0f, 8.0f));     // too far from the right railing -> right
+#if XB4_RAIL_MID
+      if (xbMid) want = wrap180(_railDir - clampf(10.0f * 0.5f * (roff - xbLeft), -8.0f, 8.0f));   // [XB4 Fix 11] the MIDDLE between the handrails
+#endif
     } else {
       if (_railOk && now - _railGoodMs > 1500) _railOk = false;
       want = _railDir;
@@ -2138,7 +2270,12 @@ void RouteMission::_l4Walk(const Sensors& s, uint32_t now) {
     }
   }
   if (_l4Ph == 1) {                                                // v10.3: the ramp opening overrides the walkway rules
-    float gw; const int8_t gr = _l4Gap(s, yaw, gw);
+    float gw; const int8_t gr0 = _l4Gap(s, yaw, gw);
+#if XB4_RAIL_MID
+    const int8_t gr = (__builtin_popcount(_corrBits) >= 2 || _railN >= 2) ? 0 : gr0;   // [XB4 Fix 11] handrails (corridor) seen: they lead, the step gap does not stop / steer
+#else
+    const int8_t gr = gr0;
+#endif
     _gWaitOn = gr == 2;
     if (gr == 2) return;
     if (gr == 1) {                                                  // > 18 deg: jump (realign = ramped stop + full-power pivot)
@@ -2150,6 +2287,17 @@ void RouteMission::_l4Walk(const Sensors& s, uint32_t now) {
   want = wrap180(yaw + clampf(wrap180(want - yaw), -10.0f, 10.0f));
   _tgt = wrap180(_tgt + clampf(wrap180(want - _tgt), -2.0f, 2.0f));
 }
+
+#if XB4_RAIL_MID
+// [XB4 Fix 11] the handrails were found (corridor centre cc, + = right of the rover). The step gap only confirms: both found at the same
+// place (within 0.8 m) -> "agree"; step gap not found or somewhere else -> "maybe snow" (user 15 Dec: snow hides the steps, the
+// handrails stand above it). The rover steers by the handrails either way.
+void RouteMission::_xbRampMsg(float cc) {
+  const bool agree = _gHave && fabsf(_gConf.c - cc) <= 0.8f;
+  strlcpy(_msg, agree ? "ramp: handrails and steps agree - driving the middle" : "steps not seen, maybe snow - using handrails", sizeof(_msg));
+  Serial.printf("[mission] %s\n", _msg);
+}
+#endif
 
 // v10.3 RAMP OPENING (campus_10.2 run 4: the rover reached the step line 1.9 m right of the ramp and drove onto the
 // stairs - they are below the LiDAR). The ramp is a 2.7-3.1 m opening in a CROSS LINE (step edge / lights / low wall)
@@ -2529,7 +2677,7 @@ void RouteMission::noteOutput(float l, float r, float dt) {
   }
   if ((fabsf(l) > 0.02f || fabsf(r) > 0.02f) && dt > 0 && dt < 0.2f) {
     _mvT += dt;                                                                    // driving time (gyro drift clock)
-    if (headAnchor && _st == L2_GO && _drift1.measured()) _base = wrap180(_base + _drift1.rate() * dt);   // [Arjun] v13 heading anchor
+    if (headAnchor && _st == L2_GO && _drift1.measured()) { _base = wrap180(_base + _drift1.rate() * dt); _xbSeaH0 = wrap180(_xbSeaH0 + _drift1.rate() * dt); }   // [Arjun] v13 heading anchor   // [XB4 Fix 8] the anchor drifts with it
   }
   // [Arjun] v13 (D5 review 2): travel during a bypass pivot is not leg distance (Campus12 137-151 s: +2.4 m on leg 2)
 #if V24_SIGNED_ODO   // [v24] reverse turn pieces in Open Sea give distance back (sim seed 4: back/forward pieces counted 50 m after 27 m)
@@ -2547,6 +2695,12 @@ void RouteMission::noteOutput(float l, float r, float dt) {
   }
   if (_outV < 0 && dt > 0 && dt < 0.2f && _st == T1_TURN && _turnNo == 3) _t3Fx += _outV * 1.03f * dt * cosf(wrap180(_t3YawNow - _t3Yaw0) * DEG_TO_RAD);   // [v20 A4 r2] reversing takes it back
   if (_outV < 0 && dt > 0 && dt < 0.2f && _st == T1_TURN && (_tk == TK_SHIFT || _tk == TK_BLEND || _tk == TK_CURVE)) _tShiftD += -_outV * 1.03f * dt;   // v10.3 backwards shift
+#if XB4_START_TURN_SAFE
+  if (dt > 0 && dt < 0.2f && _st == T1_TURN && _turnNo == 10 && _tk == TK_CURVE) {   // [XB4 14Dec] start turn: net travel (+ forward)
+    _soNetM += _outV * 1.03f * dt;                               // as commanded (limits the reverse: no drop sensor behind)
+    _soNetFw += _outV * 1.03f * dt;                              // the same, but a reverse piece that did not turn the rover is taken back
+  }
+#endif
 #ifndef T1_NETDIST
 #define T1_NETDIST 1
 #endif
@@ -2620,6 +2774,10 @@ void RouteMission::update(const Sensors& s, RoverLink& rover, float padL, float 
   if (c == C_START && !startEat && _st == IDLE) {
     _leg = 1;   // [v23.2] start orient + leg 1 drive like v20 (was: leg of the previous run until the wall was found)
     const bool soPassNow = _soPass; _soPass = false;
+#if XB4_START_CHECK
+    if (!soPassNow) _xbReN = 0;                                         // [XB4 12Dec] a START from the phone (not from the orient): new count
+    _xbRestart = false; _xbCsN = 0; _xbCr = 0; _xbNear = false;
+#endif
     WallFit w = WallFit::measure(s, true, nullptr);
 #ifndef T1_GAPSTART
 #define T1_GAPSTART 1
@@ -2630,11 +2788,28 @@ void RouteMission::update(const Sensors& s, RoverLink& rover, float padL, float 
         w.ok = true; w.distM = d; w.angleDeg = -wrap180(b + 90.0f); w.rmsM = 0; w.points = 8;
       }
     }
+#if XB4_START_LONGEST
+    // [XB4 Fix 12] START from the phone ALWAYS goes through the start look first (stand ~2 s, 8 LiDAR scans, the LONGEST wall: >= 8 points,
+    // >= 2 m long, straight within 6 cm, the same line on >= 5 of 8 scans). A person / bench / bike is never that line, and people who
+    // move do not show up on 5 of 8 scans. Already lined up -> it starts at once; else the start turn until the longest wall is LEFT.
+    if (!soPassNow) { w.ok = false; strlcpy(_msg, "start: looking for the longest wall (2 s, people ignored)", sizeof(_msg)); }
+    else {                                                              // after the look: follow THAT wall (not a short thing closer on the left)
+      float b2 = 0, d2 = 0;
+      if ((_wallLine(s, b2, d2, 400) || _wallLine(s, b2, d2, 600)) && fabsf(wrap180(b2 + 90.0f)) <= 20.0f) {
+        w.ok = true; w.distM = d2; w.angleDeg = -wrap180(b2 + 90.0f); w.rmsM = 0; w.points = 8;
+      }
+    }
+#elif XB4_START_CHECK
+    if (!soPassNow && w.ok) {                                           // [XB4 12Dec] START from the phone: is the LONG wall (B) on the right?
+      float b2 = 0, d2 = 0;                                             // then the short "wall" on the left is not B -> turn first (start orient)
+      if (_wallLine(s, b2, d2, 400) && b2 > 20.0f && b2 < 160.0f) { w.ok = false; strlcpy(_msg, "start check: long wall on the RIGHT - turning first", sizeof(_msg)); }
+    }
+#endif
     if (!rover.connected()) strlcpy(_msg, "Not started: rover not connected", sizeof(_msg));
     else if (!s.imuOk() || !s.lidarOk()) strlcpy(_msg, "Not started: IMU / LiDAR not ready", sizeof(_msg));
     else if (!w.ok || fabsf(w.angleDeg) > 20 || (_frontM < (T1_GAPSTART ? 0.6f : 1.0f) && !soPassNow)) {   // [v16] campus15: a wall right ahead = not lined up; [v16b] unless the orient just found the longest wall on the left (else orient -> start -> orient loops forever)
       if (startShift && !_soOn) {                                       // v10.3: not parallel on the left -> find the wall and turn
-        _soOn = true; _soN = 0; _soRound = 0; _soFar = false; _soT0 = _soMs = now;
+        _soOn = true; _soN = 0; _soRound = 0; _soFar = false; _soT0 = _soMs = now; _soNetM = _soNetFw = 0; _xbSoMsg = false;   // [XB4 14Dec] drift budget
         if (_log && !_log->active()) _log->start();                     // the log records the orient too
         strlcpy(_msg, "start: looking for the B wall (standing still)", sizeof(_msg));
       } else strlcpy(_msg, "Not started: no wall on the LEFT (place the rover parallel to the B wall)", sizeof(_msg));
@@ -2890,6 +3065,20 @@ void RouteMission::update(const Sensors& s, RoverLink& rover, float padL, float 
       // hold runs (v7: campus_6 leg 4 - the 12 deg failsafe fired 5 times because realign waited 3 s after Resume)
       if (fabsf(wrap180(_tgt - yaw)) > 10.0f && now - _rlMs > 1000) { _realign(s, _tgt, "off the wall line - turning parallel"); break; }
       _leg1(s, l, r);
+#if XB4_START_CHECK
+      if (_xbRestart) {                                            // [XB4 12Dec] start check: the "wall" it started on was not the B wall
+        _xbRestart = false; l = r = 0; _go(IDLE);                // GentleDrive ramps the stop
+        if (_xbReN >= 2) {
+          strlcpy(_msg, "Not started: B wall lost right after the start (3x) - place the rover 1-3 m from B, nobody between", sizeof(_msg));
+        } else {
+          _xbReN++;
+          _soOn = true; _soN = 0; _soRound = 0; _soFar = false; _soT0 = _soMs = now; _soNetM = _soNetFw = 0; _xbSoMsg = false;   // [XB4 14Dec] drift budget   // the same start orient as after START
+          snprintf(_msg, sizeof(_msg), "start check: wall lost after %.1f m - looking for the B wall again (%u/2)", _dist, _xbReN);
+          if (_log) _log->event(MissionLog::EV_RETRY);
+        }
+        Serial.printf("[mission] %s\n", _msg);
+      }
+#endif
       break;
     case T1_TURN:
       wheels = _tk != TK_SHIFT && _tk != TK_ROLL && _tk != TK_CURVE && !(_tk == TK_BLEND && _bPh == 2);
@@ -3131,6 +3320,28 @@ void RouteMission::update(const Sensors& s, RoverLink& rover, float padL, float 
         // sideways shift right at the start: offset ramps in / out at 1 deg per scan (the 12 deg failsafe never sees a jump)
         _shiftOff += clampf(((V24_SEA_BOARD_SIDE && _sbRight) ? -8.0f : (_dist2 < _shiftEndM ? 10.0f : 0.0f)) - _shiftOff, -1.0f, 1.0f);   // [v24] board close right -> shift LEFT
         _tgt = wrap180(_base - _shiftOff + _latOff + seaTrimDeg - _ebOff);   // v12: the end-board offset ONCE per refresh (v11 subtracted it every tick: campus_11 +102 deg jump)
+#if XB4_SEA_HEAD
+        {   // [XB4 Fix 8] Test 9: the row (11 m) + building (29 m) references moved the target -34 -> -25 deg (left); the rover held it
+            // within 1 deg and ended ~2 m left at the edge. The references now correct at most xbSeaTolDeg from the start heading.
+          if (xbSeaTolDeg < 11.9f) {
+            const float tol = xbSeaTolDeg;
+            _base = wrap180(_xbSeaH0 + clampf(wrap180(_base - _xbSeaH0), -tol, tol));              // no wind-up of the direction
+            const float h = wrap180(_xbSeaH0 + clampf(wrap180(_base + _latOff - _xbSeaH0), -tol, tol));   // direction + side term together
+            _tgt = wrap180(h - _shiftOff + seaTrimDeg - _ebOff);                                    // start shift / end board unchanged
+          }
+          // left side guard: LiDAR 252-292 deg (bins 63..73), >= 2 bins closer than xbSideM on 2 scans in a row -> up to 6 deg right,
+          // 0.5 deg per scan in and out (the 12 deg heading failsafe never sees a jump). Not in the first 6 m (C building on the left at the start)
+          // and not after END_BOARD. Replay: Test 9 would steer right from 32 m (left 1.47 -> 0.73 m before the STOP at 34.6 m).
+          float lm = 9.9f; int nc = 0;
+          for (uint8_t k = 63; k <= 73; k++) { const uint16_t c = s.lidarCm(k); if (c >= 30 && c / 100.0f < xbSideM) { nc++; lm = fminf(lm, c / 100.0f); } }
+          const bool close = xbSideM > 0.1f && _dist2 >= 6.0f && !_ebOn && nc >= 2;   // not once the end board steers (Test 8: board 2 on the right)
+          _xbSideN = close ? (uint8_t)(_xbSideN < 250 ? _xbSideN + 1 : 250) : 0;
+          const float want = _xbSideN >= 2 ? clampf(8.0f * (xbSideM + 0.2f - lm), 2.0f, 6.0f) : 0.0f;
+          if (want > 0 && _xbSideOff == 0) { strlcpy(_msg, "open sea: left side close - steering right", sizeof(_msg)); if (_log) _log->event(MissionLog::EV_EDGE_PUSH); }
+          _xbSideOff += clampf(want - _xbSideOff, -0.5f, 0.5f);
+          _tgt = wrap180(_tgt - _xbSideOff);
+        }
+#endif
       }
       // END BOARD (v10.3, campus_10.3): the board / low wall on the right is seen only in the last 3-5 m before the end wall (0.68-1.75 m in 7 logs: the
       // distance tells how wide the rover ended: rover 7 1.57, campus_9 1.74, c102_3 0.98). After the gate: a right-side line 0.4-3.0 m, parallel to the path
@@ -3152,6 +3363,22 @@ void RouteMission::update(const Sensors& s, RoverLink& rover, float padL, float 
         else if (!_ebOn) _ebN = 0;
       }
       _ds.setTarget(_tgt);
+#if XB4_SEA_HEAD
+      {   // [XB4 Fix 9] heading check during the WHOLE Open Sea: the target is the start direction (+-3 deg, Fix 8; plus only the deliberate
+          // start shift / left side guard / end board steering). More than 5 deg off for 5 s in a row (the heading hold did not bring it
+          // back) -> car-like turn back onto it, then drive on. (v25 only turned back at 12 deg off for 2 s.)
+        if (!_xbHdLast || now - _xbHdLast > 500) _xbHdOff = 0;      // not driving straight in the Open Sea just before: start again
+        _xbHdLast = now ? now : 1;
+        if (fabsf(wrap180(yaw - _tgt)) > 5.0f) {
+          if (!_xbHdOff) _xbHdOff = now ? now : 1;
+          if (now - _xbHdOff >= 5000) {
+            _xbHdOff = 0; if (_log) _log->event(MissionLog::EV_FAILSAFE); l = r = 0;
+            _realign(s, _tgt, "heading check: >5 deg off the Open Sea direction for 5 s - turning back");
+            break;
+          }
+        } else _xbHdOff = 0;
+      }
+#endif
       if (_ds.update(s.imuOk(), yaw, _cruise(), now, l, r) == DriveStraight::FAIL) { if (_log) _log->event(MissionLog::EV_FAILSAFE); l = r = 0; _realign(s, _tgt, "heading failsafe - turning back"); }
       break;
     }
@@ -3198,6 +3425,18 @@ void RouteMission::update(const Sensors& s, RoverLink& rover, float padL, float 
         }
       } else _endOn = false;
       if (_guard(s, now, emergency)) break;
+#if XB4_RAMP_SHIFT
+      if (l4 && _xbSh) {                                            // [XB4 12Dec] side shift: straight on the 40 deg heading, then line up again
+        if (_xbSh == 1) { _xbSh = 2; _xbShD0 = _dist; _xbShMs = now; }
+        const float yl = _l4LineAhead(s, wrap180(_l4Dir - yaw));
+        if (_dist - _xbShD0 >= _xbShNeed || now - _xbShMs > 20000 || _frontM < 0.8f || (yl > 0 && yl < 0.9f)) {
+          _xbSh = 0; _tgt = _l4Dir; l = r = 0;
+          _realign(s, _l4Dir, "shift done - lining up with the ramp"); break;
+        }
+        const float k = clampf(0.01f * wrap180(_xbShHd - yaw), -0.10f, 0.10f);   // heading held, inner wheel >= 0.08
+        l = 0.18f - k; r = 0.18f + k; break;
+      }
+#endif
       if (l4 && _l4Ph == 2 && ((!extOn && _entFrom >= 0 && _dist - _entFrom >= 1.5f) || (_corrFrom >= 0 && _dist - _corrFrom > 25.0f))) {
         if (_log) _log->event(MissionLog::EV_AT_I);
         if (ihAuto) { l = r = 0; _ihStart(s, now); break; }   // [Arjun] v13
@@ -3218,6 +3457,12 @@ void RouteMission::update(const Sensors& s, RoverLink& rover, float padL, float 
         l = r = 0;                                  // GentleDrive ramps the stop
         if (!_gWaitMs) { _gWaitMs = now; if (_log) _log->event(MissionLog::EV_GAP_WAIT);
           strlcpy(_msg, "step line ahead, not lined up with the ramp opening - waiting", sizeof(_msg)); }
+#if XB4_RAMP_SHIFT
+        if (_gHave && fabsf(_gConf.c) >= 0.35f && now - _gWaitMs > 2000) {   // [XB4 12Dec] 12 Dec run 2: opening 1.96 m LEFT, the 15 deg steer could not reach it
+          _xbShC = _gConf.c;                                        // remember where the opening is (- = left)
+          if (_arTry(AR_RAMP_GAP, "ramp opening beside - shifting", s, now)) { _gWaitMs = 0; break; }
+        }
+#endif
         if (now - _gWaitMs > 20000 && _arTry(AR_RAMP_GAP, "ramp opening", s, now)) { _gWaitMs = 0; break; }
         if (now - _gWaitMs > 20000) { _gWaitMs = 0; _ask(END_ASK, AR_OLD("Ramp opening not found or blocked. Line the rover up with the ramp (MANUAL), then GO.")); }
         break;
@@ -3280,6 +3525,12 @@ void RouteMission::update(const Sensors& s, RoverLink& rover, float padL, float 
       break;
     }
     case HOLD: {
+#if XB4_START_CHECK
+      if (_leg == 1 && _xbCsN >= 6) {                               // [XB4 12Dec] 12 Dec run 1: corner stop / hold / hold end every 2 s for 70 s+
+        _xbCsN = 0; _prev = L1_FOLLOW;                              // (each hold < 20 s, so the 20 s "blocked" rule never ran) -> auto recovery
+        if (_arTry(AR_HOLD, "leg 1: corner blocked again and again", s, now)) { _arRev = 0.6f; _arRevHold = true; _arStand = 3000; break; }
+      }
+#endif
       if (_poleFound && !_poleUsed && _leg == 4) {                 // [v18.2] pole found: stand and wait for the operator (pop-up)
         if (autoRecover) { _poleUsed = true; _poleRoute(s, now); if (_log) _log->event(MissionLog::EV_AR_AUTO); break; }
         _stMs = _avMs = now; strlcpy(_msg, "Block I pole found - waiting: continue I -> K -> H?", sizeof(_msg)); break; }
@@ -3519,6 +3770,12 @@ void RouteMission::_leg1(const Sensors& s, float& l, float& r) {
       _wallOk = false; _cN = 0; _acqN = 0; _jumpN = 0; _wyN = _wyI = 0; _drift1.newSegment();
       if (_leg == 1) _lostAt = _dist;                       // v9: start of a gap (same as the logged wall_lost)
       if (_log) _log->event(MissionLog::EV_WALL_LOST);     // gap / door: keep the last target heading (gyro)
+#if XB4_START_CHECK && !XB4_START_LONGEST   // [XB4 Fix 12] the 3 m re-check is removed (user 15 Dec: the rover may be placed anywhere; Fix 12 checks at START)
+      if (_leg == 1 && _st == L1_FOLLOW && _dist < 3.0f) {   // [XB4 12Dec] 12 Dec run 1: lost after 1.1 m, then 9 m blind into a corner.
+        float b = 0, d = 0;                                 // a long wall still on the LEFT (+-30 deg) = the rover stands at the B/C gap edge: normal
+        if (!(_wallLine(s, b, d, 400) && fabsf(wrap180(b + 90.0f)) <= 30.0f)) _xbRestart = true;
+      }
+#endif
     }
     _pillars(s);
   }
@@ -4481,17 +4738,26 @@ void RouteMission::_us45(const Sensors& s, float l, float r) {
 void RouteMission::_arReset() {
   for (int i = 0; i < AR_N; i++) { _arN[i] = 0; _arT0[i] = 0; }
   _arGOk = false; _arSite = 0; _arPh = 0; _arExt = 0; _arL2Ext = 0; _rhOn = _rhSkip = false; _arBaseSet = false; _arTiltN = 0; _arTiltP = false; _arTiltMs = 0;
+  _xbSh = 0; _xbShC = 0;   // [XB4 12Dec] ramp side shift off
 }
 
 bool RouteMission::_arTry(uint8_t site, const char* why, const Sensors& s, uint32_t now) {
   if (!autoRecover || site >= AR_N) return false;   // [v23.4] auto recovery on the WHOLE route (user decision)
   if (!_arN[site]) { _arT0[site] = now ? now : 1; if (site != _arSite) _arBaseSet = false; }
-  if (_arN[site] >= arMax || now - _arT0[site] > (uint32_t)(arCapS * 1000.0f)) {   // ladder exhausted: STUCK (no button needed)
+#if XB4_SEA_HEAD
+  const int arMaxSite = site == AR_L2_END ? 2 : (int)arMax;   // [XB4 Fix 9] Open Sea end: 2 tries (50 -> 54 -> 58 m), not 6 (24 m)
+#else
+  const int arMaxSite = (int)arMax;
+#endif
+  if (_arN[site] >= arMaxSite || now - _arT0[site] > (uint32_t)(arCapS * 1000.0f)) {   // ladder exhausted: STUCK (no button needed)
     if (_log) _log->event(MissionLog::EV_AR_FAIL);
     _arSite = site; _arRet = _st; _arPh = 9; _arMs = now ? now : 1; _arWaitMs = 0; _arTiltP = false;
     for (int i = 0; i < 90; i++) _arScan[i] = s.lidarCm(i);
     strlcpy(_arWhy, why, sizeof(_arWhy));
     strlcpy(_msg, "STUCK: lift the rover and place it a little further ahead - it continues by itself", sizeof(_msg));
+#if XB4_SEA_HEAD
+    if (site == AR_L2_END) strlcpy(_msg, "Open Sea: wall E not found after 2 tries (58 m) - check position, place it facing wall E", sizeof(_msg));   // [XB4 Fix 9]
+#endif
     _go(RECOVER); return true;
   }
   const uint8_t n = ++_arN[site];
@@ -4510,6 +4776,9 @@ bool RouteMission::_arTry(uint8_t site, const char* why, const Sensors& s, uint3
     case AR_HP_NOLINE: _arRev = 0; _arFwd = 1.5f; break;             // backed 4 m without the H line: forward again, re-check
     case AR_IH_RAMP: _arRev = 1.0f; break;                           // off the 2nd ramp backwards
     case AR_TURN_ROOM: _arRev = 0; _arStand = 5000; break;           // no room either way: wait, then the turn again
+#if XB4_RAMP_SHIFT
+    case AR_RAMP_GAP: if (fabsf(_xbShC) >= 0.35f) { _arRev = 1.5f; _arRevHold = true; } break;   // [XB4 12Dec] straight back 1.5 m: room for the shift
+#endif
     case AR_L2_END: _arRev = 0; break;                               // [XB4 Test2 fix] Open Sea end not reached yet: no reverse, stand 1.5 s and drive on
     default: break;
   }
@@ -4621,6 +4890,16 @@ void RouteMission::_arResume(const Sensors& s, uint32_t now, float yaw) {
     case AR_RAMP_GAP:                                                // line up again on the walkway heading; 3rd try: look mode (I wall / pole)
       _gWaitMs = 0;
       if (n >= 3) { _l4Look = true; _corrAheadOn = false; _gWaitOn = false; if (_l4Ph < 2) { _l4Ph = 2; _l4PhStart = _dist; _railDir = _l4Dir; _railOk = false; } _tgt = _railDir; _ds.setTarget(_tgt); _go(L4_FOLLOW); return; }
+#if XB4_RAMP_SHIFT
+      if (fabsf(_xbShC) >= 0.35f) {                                 // [XB4 12Dec] 40 deg curve toward the opening, straight, curve back (L4_FOLLOW below)
+        const float sd = _xbShC < 0 ? 1.0f : -1.0f;                  // c < 0 = opening on the LEFT = yaw plus
+        _xbShHd = wrap180(_l4Dir + sd * 40.0f);
+        _xbShNeed = clampf(0.8f * fabsf(_xbShC) / sinf(40.0f * DEG_TO_RAD), 0.4f, 3.5f);   // 0.8: the two curve pieces shift a little too
+        char m[72]; snprintf(m, sizeof(m), "ramp opening %.2f m %s: shifting toward it", fabsf(_xbShC), _xbShC < 0 ? "left" : "right");
+        _xbSh = 1; _xbShC = 0; _gN = 0; _gHave = false; _gAge = 0;   // find the opening again after the shift
+        _go(L4_FOLLOW); _tgt = _xbShHd; _realign(s, _xbShHd, m); return;
+      }
+#endif
       _go(L4_FOLLOW); _realign(s, _l4Dir, "AUTO: line up"); return;
     case AR_AJOG: case AR_XSTEPS: case AR_XPOST: _arExt += 4.0f; _go(L4_FOLLOW); return;       // search 4 m further
     case AR_XLOST: _aLineAt = _dist; _aLostN = 0; _go(L4_FOLLOW); return;
@@ -4628,7 +4907,18 @@ void RouteMission::_arResume(const Sensors& s, uint32_t now, float yaw) {
     case AR_IH_WIN: case AR_IH_TURN: case AR_IH_BLOCK: case AR_IH_STEPS: case AR_IH_LOST: case AR_IH_RAMP:
       _ihHold = false; _ihPHiMs = now; _ihPBase = _ihPLp; _go(IH); _ihGo(_ihPh, yaw); return;
     case AR_HOLD: _go(_prev == HOLD || !_prev ? (uint8_t)L4_FOLLOW : _prev); _realign(s, wrap180(_arHd + alt * step), "AUTO: line up"); return;
+#if XB4_SEA_HEAD
+    case AR_L2_END: {   // [XB4 Fix 9] before each 4 m try: heading vs the Open Sea start direction (_xbSeaH0, Fix 8). Within 5 deg -> drive on
+                        // along the start direction; more -> car-like turn back onto it first (it never drives the 4 m pointing off to a side)
+      const float dv = wrap180(yaw - _xbSeaH0);
+      _arL2Ext += 4.0f; _base = _tgt = _xbSeaH0; _refKind = 0; _refN = _refI = 0; _frontSeen = false; _seaEi = 0;
+      _ds.start(yaw, now); _ds.setTarget(_tgt); _go(L2_GO);
+      if (fabsf(dv) > 5.0f) _realign(s, _xbSeaH0, "AUTO: back on the Open Sea direction first");
+      else snprintf(_msg, sizeof(_msg), "AUTO: Open Sea try %d/2 - heading ok (%.0f deg), 4 m more", (int)n, dv);
+      return; }
+#else
     case AR_L2_END: _arL2Ext += 4.0f; /* [XB4 Test2 fix] drive 4 m further per try (was: re-failed at once, Test 2) */ _base = _tgt = yaw; _refKind = 0; _refN = _refI = 0; _frontSeen = false; _seaEi = 0; _go(L2_GO); return;
+#endif
     default: _go(_arRet ? _arRet : (uint8_t)L4_FOLLOW); return;
   }
 }

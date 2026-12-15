@@ -1,3 +1,30 @@
+// =====================================================================================================================
+// TeamXB4 CHANGES - Shebil Antony (kit 04), on Arjun's v25 code. Search the tag to find each change in the code.
+//   Fix 1 (11 Dec)  [XB4 Test2 fix]  Open Sea auto recovery drives +4 m per try instead of failing again at 50 m (Test 2).
+//   Fix 2 (12 Dec)  [XB4 12Dec]      Random start check (XB4_START_CHECK): long wall on the right at START -> orient first;
+//                                    wall lost < 3 m -> stand and orient again (max 2x); leg-1 corner-stop loop -> back off.
+//                                    (The START check and the 3 m re-check are replaced by Fix 12; the corner-stop part stays.)
+//   Fix 3 (12 Dec)  [XB4 12Dec]      Ramp at Block I (XB4_RAMP_SHIFT): opening off to the side -> back 1.5 m, shift sideways, realign.
+//   Fix 4 (12 Dec)  TestPage.h       CSV download button on the phone page (box .bin log converted in the phone).
+//   Fix 5 (12 Dec)  [XB4 12Dec]      Speed (XB4_SPEED): slope compensation + slow to 0.18 / 0.20 when something is within 2 m.
+//   Fix 6 (12 Dec)  [XB4 12Dec]      Open Sea ultrasonic creep (XB4_US_CREEP): front US alone, LiDAR clear -> creep 0.15, not stop.
+//   Fix 7 (14 Dec)  [XB4 14Dec]      Random start turn safety (XB4_START_TURN_SAFE, Prakash K-turn logic): forward pieces 0.40 m,
+//                                    net drift max 0.60 m forward / back, drop check, "Not started: no room" if it cannot turn.
+//   Fix 8 (15 Dec)  [XB4 Fix 8]      Open Sea heading (XB4_SEA_HEAD, Test 9): target kept within 3 deg of the leg-2 start heading
+//                                    (/mis/set?seatol=) + left side guard: LiDAR left < 1.5 m -> steer up to 6 deg right (?seaside=).
+//   Fix 9 (15 Dec)  [XB4 Fix 9]      Open Sea heading check: during the WHOLE Open Sea, > 5 deg off the start direction for 5 s ->
+//                                    car-like turn back onto it. Fix 1 made safer: the same check before each 4 m try at 50 m;
+//                                    max 2 tries (58 m), then stop: "wall E not found".
+//   Fix 10 (15 Dec) [XB4 Fix 10]     Random start turn: max 0.40 m forward (was 0.60 m) from where the rover was put down; max 0.60 m
+//                                    backward unchanged. Gives more room toward the ramp edge in front.
+//   Fix 11 (15 Dec) [XB4 Fix 11]     Ramp at Block I (XB4_RAIL_MID): the HANDRAILS lead (snow hides the steps). Corridor seen on 2 of 5
+//                                    scans -> the step gap no longer stops / steers; on the ramp: the middle between both sides.
+//                                    Phone: "ramp: handrails and steps agree" / "steps not seen, maybe snow - using handrails".
+//   Fix 12 (15 Dec) [XB4 Fix 12]     Random start (XB4_START_LONGEST): START always looks first (~2 s, 8 scans, longest wall >= 2 m
+//                                    within 4 m / 6 m, same line on 5 of 8 scans -> people / bench / bike ignored). Drives off only
+//                                    when the LONGEST wall is on its LEFT, else the start turn until it is. 3 m re-check of Fix 2 removed.
+// Status: Fix 1-7 compiled and run on the rover (Tests 2-9). Fix 8-12 compiled only - NOT yet tested on the rover.
+// =====================================================================================================================
 #include "BuildConfig.h"   // [v23.1] build switches from ONE place (see BuildConfig.h)
 #pragma once
 #ifndef AUTO_RECOVER
@@ -173,6 +200,8 @@ public:
   // v7 cross-track PID on the row distance (simulated V6 vs V7, tools/sim_open_sea.py): deg per m of side error,
   // deg per (m*s) integral (a constant sideways pull: slanted cobbles), deg per (m/s) damping. Integral max 4 deg.
   float seaKp = 10.0f, seaKi = 1.5f, seaKd = 20.0f;
+  float xbSeaTolDeg = 3.0f;   // [XB4 Fix 8] Open Sea: max deg the target may move away from the leg-2 start heading (/mis/set?seatol=, 12 = almost v25)
+  float xbSideM = 1.5f;       // [XB4 Fix 8] Open Sea: left side closer than this -> steer gently right (/mis/set?seaside=, 0 = off)
   // v7 last leg (after T3): only the wall ahead-left within 15 deg of the expected direction counts (campus_6: the
   // old fit caught the corner and chased -45 deg instead of -80); close in to leg4WallM while driving ahead
   float leg4WallM = 1.0f;
@@ -294,19 +323,45 @@ public:
   float _cRate() const { return _t3R > 0 ? _t3Rate : curveRate; }   // [v20 A4] wanted car-like turn rate of this turn
   bool _t3LeftOpen(const Sensors& s) const;
   float _t3Radius(const Sensors& s, float toGoDeg) const;
+#ifndef XB4_SPEED
+#define XB4_SPEED 1         // [XB4 12Dec] 1 = slope compensation (uphill faster, downhill slower) + slow down when something is within 2 m ahead. 0 = fixed speed (v25)
+#endif
+#ifndef XB4_US_CREEP
+#define XB4_US_CREEP 1      // [XB4 12Dec] 1 = Open Sea: front ultrasonic alone (LiDAR clear) -> creep 0.15 instead of stopping. 0 = stop as v25
+#endif
+#ifndef XB4_START_CHECK
+#define XB4_START_CHECK 1   // [XB4 12Dec] 1 = B wall lost within 3 m of the start -> stand, look for B again (max 2x); leg-1 corner-stop loop -> auto recovery. 0 = v25 as it was
+#endif
+#ifndef XB4_RAMP_SHIFT
+#define XB4_RAMP_SHIFT 1    // [XB4 12Dec] 1 = ramp opening seen beside the rover at the step line -> back off and shift sideways toward it. 0 = v25 as it was
+#endif
 #ifndef SO_PASS
 #define SO_PASS true
 #endif
 #ifndef SO_AWAY
 #define SO_AWAY true
 #endif
+#ifndef XB4_SEA_HEAD
+#define XB4_SEA_HEAD 1      // [XB4 Fix 8] 1 = Open Sea target heading kept within xbSeaTolDeg of the heading at the leg-2 start (the row /
+                            // building references may only correct a little) + left side guard (LiDAR left < xbSideM -> steer gently right). 0 = v25
+#endif
+#ifndef XB4_START_LONGEST
+#define XB4_START_LONGEST 1 // [XB4 Fix 12] 1 = START: drive off only if the LONGEST wall is on the left (else start turn); no 3 m re-check. 0 = Fix 2
+#endif
+#ifndef XB4_RAIL_MID
+#define XB4_RAIL_MID 1      // [XB4 Fix 11] 1 = Block I ramp: handrails lead (step gap only confirms), drive the middle between both sides. 0 = v25
+#endif
+#ifndef XB4_START_TURN_SAFE
+#define XB4_START_TURN_SAFE 1   // [XB4 14Dec] random-start turn (start orient) after Prakash's K-turn: forward pieces 0.40 m, the rover
+#endif                          // stays within +-0.6 m of where it was put down, a reverse piece that does not turn the rover is not
+                                // counted as travel, angled ultrasonic far echo = ground falls away -> no forward 1 s. 0 = v25 as it was
 #ifndef SO_FWD
 #define SO_FWD 0.70f   // [v16c] was 1.00: shorter forward pieces in the start orient = less drift off the wall (ORIENT seed 8 drifted 3 m away)
 #endif
 #ifndef SO_BACK
 #define SO_BACK 1.00f
 #endif
-  float soFwdM = SO_FWD;      // [v16b] start orient: longest forward piece
+  float soFwdM = XB4_START_TURN_SAFE ? 0.40f : SO_FWD;   // [XB4 14Dec] 0.40 m like Prakash kSegM (v25: 0.70)      // [v16b] start orient: longest forward piece
   float soBackM = SO_BACK;    // [v16b] start orient: longest reverse piece (forward ~ reverse = the orient turns in place)
   float curveInMin = 0.05f;  // [v16] inner wheel never below this (all wheels drive)
   uint16_t curveRestMs = 600;  // [v14.3] gearbox: stand still this long (ms) before every change of direction in the car-like turn; >0 also = never pivot after too many pieces (crest)
@@ -399,7 +454,21 @@ private:
     const bool protectedPhase = _rhOn || _pmOn || _a1Ph || _hpPh || _parkPh || _kRevPh || _gSlow ||
                                 (_st == L4_FOLLOW && (_l4Ph == 20 || (_l4Look && _l4Ph < 4)));
     const float autoBoost = straight && !protectedPhase ? _boost : 0.0f;
-    const float v = (_gSlow ? fminf(b, l4LookSpeed) : b) + speedAdj + autoBoost; return v < 0.12f ? 0.12f : (v > 0.45f ? 0.45f : v);
+    float v = (_gSlow ? fminf(b, l4LookSpeed) : b) + speedAdj + autoBoost;
+#if XB4_SPEED
+    if (straight && !protectedPhase && (_leg <= 3 || (_leg == 4 && _l4Ph < 2 && !_rampSeen && !_l4Look))) {   // [XB4 12Dec] not in turns / pole / park / ramp to I / look mode
+      const float sl = _pitchLp - _pitch0;                     // + = nose up = uphill (pitch 3 s low-pass vs the start)
+      const float adj = sl > 2.0f ? fminf(0.08f, 0.015f * (sl - 2.0f)) : (sl < -2.0f ? fmaxf(-0.06f, 0.01f * (sl + 2.0f)) : 0.0f);
+      const float cap = _leg <= 3 ? 0.30f : 0.35f;               // legs 1-3: the 0.30 motor limit; leg 4 already drives the I ramp at 0.35
+      if (adj > 0) v = fminf(v + adj, fmaxf(v, cap));
+      else if (adj < 0) v = fmaxf(v + adj, fminf(v, 0.16f));
+      if (_xbNear) v = fminf(v, _leg <= 3 ? 0.18f : 0.20f);      // something within 2 m ahead: slow (released above 2.3 m)
+    }
+#endif
+#if XB4_US_CREEP
+    if (_xbCr == 1 && straight) v = fminf(v, 0.15f);             // Open Sea: ultrasonic-only alarm, LiDAR clear -> creep
+#endif
+    return v < 0.12f ? 0.12f : (v > 0.45f ? 0.45f : v);
   }
   void _startLeg2(const Sensors& s);
   void _startLeg3(const Sensors& s);
@@ -799,6 +868,15 @@ private:
   uint8_t _arSite = 0, _arPh = 0, _arRet = 0, _arN[AR_N] = {0}, _arTiltN = 0;
   uint32_t _arT0[AR_N] = {0}, _arMs = 0, _arWaitMs = 0, _arTiltMs = 0, _arTickMs = 0;
   float _arD = 0, _arSide = 1.0f, _arHd = 0, _arRev = 0, _arFwd = 0, _arStand = 1500, _arBase = 0, _arExt = 0;
+  // [XB4 12Dec] start check (B wall lost right after the start -> look for B again) + leg-1 corner-stop loop counter
+  uint8_t _xbReN = 0; bool _xbRestart = false;
+  uint8_t _xbCr = 0; float _xbCrD0 = 0; bool _xbNear = false;   // [XB4 12Dec] ultrasonic creep (0 off, 1 creeping, 2 real object) / something within 2 m
+  uint8_t _xbCsN = 0; uint32_t _xbCsWin = 0; float _xbCsD = 0;
+  // [XB4 12Dec] side shift toward the ramp opening before Block I (back off, 40 deg curve toward it, straight, curve back)
+  uint8_t _xbSh = 0; float _xbShHd = 0, _xbShNeed = 0, _xbShD0 = 0, _xbShC = 0; uint32_t _xbShMs = 0;
+  uint32_t _xbHdOff = 0, _xbHdLast = 0;   // [XB4 Fix 9] Open Sea heading check: since when > 5 deg off / last L2_GO tick
+  void _xbRampMsg(float cc);   // [XB4 Fix 11] ramp: handrails + steps agree / maybe snow
+  float _xbSeaH0 = 0, _xbSideOff = 0; uint8_t _xbSideN = 0;   // [XB4 Fix 8] leg-2 start heading (anchor) / left-guard offset deg / close scans
   float _arL2Ext = 0;   // [XB4 Test2 fix] Open Sea: extra metres granted by AR_L2_END tries (own variable, not shared with leg 4 _arExt)
   bool _arTiltP = false, _arBaseSet = false, _rhOn = false, _rhSkip = false;
   float _rhTgt = 0; uint32_t _rhMs = 0;
@@ -811,5 +889,7 @@ private:
   void _arStep(const Sensors& s, uint32_t now, float yaw, float& l, float& r);
   void _arResume(const Sensors& s, uint32_t now, float yaw);
   void _arReset();
+  void _xbSoPiece(float yaw);   // [XB4 14Dec] start turn: a piece ends / starts
+  float _soNetM = 0, _soNetFw = 0, _xbSoY0 = 0, _xbSoN0 = 0; uint32_t _xbDropMs = 0; bool _xbSoMsg = false;   // [XB4 14Dec] start-turn drift
   bool _arAutoI(const Sensors& s, uint32_t now, const char* why);   // Block I reached without the pole route: start it (no stop)
 };

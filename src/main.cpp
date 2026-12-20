@@ -1,3 +1,13 @@
+// =====================================================================================================================
+// TeamXB4 CHANGES (kit 04), on the team version of 17/18 Dec (taught route + H park).
+//   Fix 14 (19 Dec) [XB4 Fix 14]  Double-tap STOP (TapStop.h + main.cpp): two firm knocks on the box while the rover drives
+//                                 -> the same STOP as the phone's BRAKE button (PAUSED, Resume from the phone).
+//                                 Threshold /mis/set?tsg= or MISSION SETTINGS (default 9 m/s^2 since 19 Dec, 0 = off). No route logic changed.
+//   Fix 14b (19 Dec)              Knock width 250 ms / gap 0.2-1.0 s like TapStart (the loop reads the IMU slower than 100 Hz);
+//                                 threshold + last knock + highest shake shown in MISSION SETTINGS on /mission.
+//   (Fixes 2-13 from our branch are not in this version yet - to be merged after the test.)
+// Status: Fix 14 / 14b tested on the rover 19 Dec - 3 of 3 double taps stopped it (threshold 9, Zone 1 B -> C).
+// =====================================================================================================================
 #include <Arduino.h>
 // =============================================================================================
 //  cas_box_mission v20 (2026-11-29, A8 integration: Block I pole any side without distance gates (A1_POLE/a1Pole), H wall reverse park without H pole (v20HPark), IMU/LiDAR safety guards (sg, stip; us45 off), 3 taps in 1.5 s + tap spike log v7 (TAP_WINDOW_MS), start search 6 m (SO_WALL6) + v17A turn fix (V17A_FIX), T3 long pieces (T3_LONG, T3_FWD 1.5), D1 RoverLink + minimal page (CAS_FULL_DASH 0); avoidance unchanged from v19). Was v19 (2026-11-29: no ask at pole, pole avoidance, K glass detector, park, 3-tap start). Was v18 (2026-11-29: start after Finish, box pitch sign, pole while driving, sweep route to K wall, park at H). Was v17 (2026-11-28: box 10, I->K->H landmark route + park at H, T1/start fixes, turn fixes). Was v16 (2026-11-19: smooth car-like turn - all wheels drive, long forward arc, real reverse, 0.6 s standstill, longest-wall start; was v15: 2026-11-19: ONE version, car-like turns only, start-area escape, I->K->H; built from v14.3: 2026-11-19: gentle turn, ultrasound + corner guard, gzip page; 2026-11-18: v13 + Ghanshyam v12.4-v12.7 + v14 turns; NOT flashed, NOT tested). Was: v13 (2026-11-16, built on the user's v12.3) - AUTONOMOUS mission B -> right turn -> open sea -> leg 3 -> T3 -> leg 4 to the KARL glass (Block I), then a
@@ -23,6 +33,7 @@
 #include "TestPage.h"          // TeamXB4: dashboard at "/mission"
 #include "XB4Status.h"         // TeamXB4: /x4/status (wheel commands, box event log)
 #include "StartTimer.h"
+#include "TapStop.h"       // [XB4 Fix 14] double-tap STOP while driving
 #include "TapStart.h"      // [v19_T] three-tap start
 static float lastCmdL = 0, lastCmdR = 0;
 static XB4Status x4;   // TeamXB4
@@ -142,6 +153,22 @@ void loop() {
     if (tap.update(ms, sq != seq, sensors.imuAccMag(), ok, cancel)) mission.tapStartRequest();
     if (tap.spikeDone() && (ok || tap.phase() == TapStart::COUNT)) { mlog.spike(tap.spikeMs(), tap.spikePeak(), tap.spikeWidthMs()); mission.tapPk = tap.spikePeak(); }   // [v20_A11] tap spike log (standing only)
     seq = sq; mission.tapPh = tap.phase(); mission.tapN = tap.taps(); mission.tapLeft = tap.leftS(ms);
+  }
+  {                                                 // [XB4 Fix 14] double-tap STOP (TapStop.h): two firm knocks while the mission drives = BRAKE
+    static TapStop tstop; static uint32_t seq2 = 0, mxMs = 0; static float mx = 0;
+    const uint32_t ms = millis(), sq = sensors.imuSeq();
+    if (sq != seq2) { const float a = sensors.imuAccMag(); if (a > mx || ms - mxMs > 3000) { mx = a; mxMs = ms; } mission.tapStopMax = mx; }   // [XB4 Fix 14b] also standing: knock and read it on /mission
+    const bool on = (mission.active() || mission.orienting()) && sensors.imuOk();
+    if (tstop.update(ms, sq != seq2, sensors.imuAccMag(), on, mission.tapStopG)) {
+      mission.tapStopRequest();
+      Serial.println("[tapstop] double tap -> STOP");
+    }
+    if (tstop.pulseDone()) {                       // every short knock above the threshold: serial + log (to tune tsg)
+      Serial.printf("[tapstop] knock %.1f m/s2, %lu ms (knocks %u)\n", tstop.pulsePeak(), (unsigned long)tstop.pulseWidthMs(), tstop.knocks());
+      mission.tapStopPk = tstop.pulsePeak();
+      mlog.spike(tstop.pulseMs(), tstop.pulsePeak(), tstop.pulseWidthMs());
+    }
+    seq2 = sq;
   }
   sensors.setLidarNearMinInten((uint8_t)mission.nearMinInten);   // v8: LiDAR near-point intensity filter (0 = off)
   float l = 0, r = 0; bool emergency = false, wheels = false;

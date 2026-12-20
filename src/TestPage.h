@@ -1,5 +1,6 @@
 // =====================================================================================================================
-// TeamXB4 CHANGES - Shebil Antony (kit 04)
+// TeamXB4 CHANGES (kit 04)
+//   Fix 14b (19 Dec) MISSION SETTINGS: "Double-tap STOP threshold" field + line with threshold, last knock, highest shake (3 s).
 //   Fix 4 (12 Dec)  CSV download: each log row has "CSV" (converted in the phone, all columns incl. LiDAR) and ".bin" buttons.
 //                   Field tested in Test 9 (CSV matches the box log). Full fix list: top of RouteMission.cpp.
 // =====================================================================================================================
@@ -206,6 +207,7 @@ canvas{display:block;margin:0 auto;max-width:100%}
 <label>Leg 4 speed (0.15 - 0.40) <input type="number" id="sL4" step="0.01" min="0.15" max="0.40"></label>
 <label>Open Sea expected length (m) <input type="number" id="sL2" step="0.5" min="5" max="80"></label>
 <label>T1 turn by itself (off = it asks) <input type="checkbox" id="sAuto" style="width:24px;height:24px"></label>
+<label>Double-tap STOP threshold m/s&sup2; (0 = off) <input type="number" id="sTsg" step="0.5" min="0" max="40"></label>
 <button class="rb g" id="bSet">Apply settings</button><div class="sub" id="setNow"></div>
 </details>
 
@@ -282,7 +284,7 @@ $('bStart').onclick=()=>{if(confirm('START MISSION from B?\nPut the rover near t
 $('bSea').onclick=()=>{if(confirm('Start Zone 2 (Open Sea) HERE?\nThe rover stands after the T1 turn (any heading); Zone 1 is skipped.'))cmd('l2here');};
 $('bBrake').onclick=()=>{cmd('stop');g('/tmr/off');};
 $('bSet').onclick=()=>{if(M&&!STAND.includes(M.st))return alert('BRAKE first');
- let q='auto='+($('sAuto').checked?1:0);[['speed','sSpeed'],['l4speed','sL4'],['l2','sL2']].forEach(([k,i])=>{if($(i).value!=='')q+='&'+k+'='+$(i).value;});g('/mis/set?'+q);};
+ let q='auto='+($('sAuto').checked?1:0);[['speed','sSpeed'],['l4speed','sL4'],['l2','sL2'],['tsg','sTsg']].forEach(([k,i])=>{if($(i).value!=='')q+='&'+k+'='+$(i).value;});g('/mis/set?'+q);};
 // ---- countdown (StartTimer: hm = Europe local HH:MM, in = seconds; now = phone clock as fallback)
 const now=()=>Math.floor(Date.now()/1000);
 $('cdArm').onclick=()=>{const t=$('cdIn').value;if(!t)return alert('Start time HH:MM');if(confirm('ACTIVATE the countdown for '+t+'?\nThe whole mission starts on its own at 0.'))g('/tmr/set?hm='+t+'&now='+now());};
@@ -379,8 +381,8 @@ function render(){if(!M)return;const st=M.st,S=M.set||{};
  let a='';if(st===1)a=btn('Turn right NOW (T1)','turn')+btn('T1 later +1 m','on1m');
  if(st===11||st===12)a=btn('Resume ('+M.prev+')','resume','g')+btn('Finish (save log)','finish');$('acts').innerHTML=a;
  // settings
- if(!seeded&&S.speed!=null){seeded=true;$('sSpeed').value=S.speed;$('sL4').value=S.l4speed;$('sL2').value=S.l2;$('sAuto').checked=!!S.auto;}
- $('setNow').textContent='active: speed '+S.speed+', leg 4 speed '+S.l4speed+', Open Sea '+S.l2+' m, T1 '+(S.auto?'by itself':'asks');
+ if(!seeded&&S.speed!=null){seeded=true;$('sSpeed').value=S.speed;$('sL4').value=S.l4speed;$('sL2').value=S.l2;$('sAuto').checked=!!S.auto;$('sTsg').value=S.tsg;}
+ $('setNow').textContent='active: speed '+S.speed+', leg 4 speed '+S.l4speed+', Open Sea '+S.l2+' m, T1 '+(S.auto?'by itself':'asks')+' | double-tap stop: threshold '+S.tsg+', last knock '+S.tsk+', highest shake (3 s) '+S.tsmax+' m/s\u00b2';
  // sensors / logs
  if(V&&$('dSen').open){drawEnv(V);const L=V.lidar||{},I=V.imu||{},P=V.gps||{},u=V.us||[],n=['Front','Left','Right','Back','Front 45°'];
   $('lidInfo').textContent=L.ok?('LiDAR '+L.pps+' packets/s, checksum errors '+L.crc+' %'):'LiDAR: no data';

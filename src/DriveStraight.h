@@ -119,6 +119,13 @@ public:
 private:
   void _out(float v, float& l, float& r) const {
     const float t = trim + _learned;
+#ifndef DS_TRIM_VCAP
+#define DS_TRIM_VCAP 1
+#endif
+    // [XB4 speed] the faster wheel may not pass 0.5 (the rover's maximum): with trim t and correction c the stronger-pushed wheel gets
+    // v (1 + |t|) + |c|. Above 0.5 it would be cut and the heading hold would lose the wheel it steers with (the rover curves away).
+    // So the speed is lowered until that wheel fits. Balanced rover (t ~ 0.05): no change up to ~0.38. mis_001 rover (t ~ 0.55): ~0.26.
+    if (DS_TRIM_VCAP && v > 0) v = fminf(v, (0.5f - fabsf(_c)) / (1.0f + fabsf(t)));
     l = _clamp(v * (1.0f - t) - _c, -0.5f, 0.5f);
     r = _clamp(v * (1.0f + t) + _c, -0.5f, 0.5f);
 #ifndef DS_MIN_WHEEL

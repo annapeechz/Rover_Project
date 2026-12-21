@@ -1,3 +1,13 @@
+// =====================================================================================================================
+// TeamXB4 CHANGES (kit 04), on the team version of 17/18 Dec (taught route + H park).
+//   Fix 14 (19 Dec) [XB4 Fix 14]  Double-tap STOP (TapStop.h + main.cpp): two firm knocks on the box while the rover drives
+//                                 -> the same STOP as the phone's BRAKE button (PAUSED, Resume from the phone).
+//                                 Threshold /mis/set?tsg= or MISSION SETTINGS (default 9 m/s^2 since 19 Dec, 0 = off). No route logic changed.
+//   Fix 14b (19 Dec)              Knock width 250 ms / gap 0.2-1.0 s like TapStart (the loop reads the IMU slower than 100 Hz);
+//                                 threshold + last knock + highest shake shown in MISSION SETTINGS on /mission.
+//   (Fixes 2-13 from our branch are not in this version yet - to be merged after the test.)
+// Status: Fix 14 / 14b tested on the rover 19 Dec - 3 of 3 double taps stopped it (threshold 9, Zone 1 B -> C).
+// =====================================================================================================================
 #include "BuildConfig.h"   // [v23.1] build switches from ONE place (see BuildConfig.h)
 #pragma once
 #ifndef AUTO_RECOVER
@@ -54,6 +64,25 @@
 #ifndef V24_LM_CP
 #define V24_LM_CP 0        // [v24] Open Sea phases by landmark checkpoints (sign board/wall behind -> store front -> past it -> building/end wall), no distance windows, no max-distance end
 #endif
+#ifndef V26_PARK_LIDAR
+#define V26_PARK_LIDAR 1   // [XB4 park] H park: rear 0.50 m from the H wall, measured by the rear LiDAR only. The back ultrasonic is NOT used:
+#endif                     //   logs mis_002/003/006 show it < 40 cm in ~45 % of readings with nothing behind (16, 28, 5 cm) -> it stopped every reverse
+#ifndef V26_K_STEP
+#define V26_K_STEP 1       // [XB4 K step] after the Block I pole + bin: ALWAYS turn right, in 30 deg steps, looking for the K wall after
+#endif                     //   each step; K wall found -> along it (phase 23) -> H park as before. Max 4 steps, then the old K search
+#ifndef V26_SOFT_STOP
+#define V26_SOFT_STOP 1    // [XB4 smooth] slow down while closing in on something (1.6 m -> 55 % at 0.6 m), hard ramp only < 0.35 m or a corner stop
+#endif
+#ifndef V26_PITCH_SPEED
+#define V26_PITCH_SPEED 1  // [XB4 speed] forward speed follows the slope: nose up -> more power, nose down -> less (leg 4; legs 1-3 with sall=1)
+#endif
+#ifndef V26_START_FIX
+#define V26_START_FIX 1    // [XB4 start fix] random start: a wall lost after a turn is looked for again (not "Not started"), <= 10 deg left
+#define V26_END_FIX 1      // [XB4 17.12.] Open Sea end: building seen -> end wall / end board from 70 % of leg2ExpM; held 3 s at a flat wall = end wall
+#define V26_RAMP_HOLD 1    // [XB4 17.12.] Open Sea ramp: keep the ramp's left edge line at rampLeftM (mis_002 good run 3.0 m)
+#define V26_PARK_KTURN 1   // [XB4 17.12.] H park as taught: arc 90, straight to 4.3 m from K, reverse arc 90, back to 0.5 m; stall boost
+#define V26_POLE_KEEP 1    // [XB4 18.12.] pole approach keeps a1WallKeepM from the I wall (bump along the wall); IMU jolt -> back off + 0.25 m
+#endif                     //   after a turn is good enough (the start accepts 20), the time limit grows while the turn still makes progress
 #ifndef V25_US_FWD_GATE
 #define V25_US_FWD_GATE 1  // [v25] no forward wheel command in any auto state after 3 agreeing front US readings < 40 cm, until backed off (park_low sim 6/8 -> 0/8 contacts)
 #endif
@@ -128,7 +157,7 @@ public:
   enum Tac : uint8_t { TK_PIVOT = 0, TK_REST, TK_SWING, TK_ARC, TK_SHIFT, TK_BLEND, TK_ROLL, TK_CURVE };   // [v14] TK_ROLL from v12.6, TK_CURVE = v14 car-like / multi-point turn
 
   // ---- settings (page: Settings)
-  float speed = 0.22f;        // campus_2: 0.25 a bit fast; boosted automatically when the rover does not move
+  float speed = 0.35f;        // [XB4 speed] 0.35 on every leg (was 0.22; campus_2: 0.25 a bit fast); boosted automatically when the rover does not move
   float turnAtM = 20.0f;      // leg 1: turn right after this distance (campus 1 + 2: the operator turned at 20 m)
   bool autoTurn = true;       // false: stop and ask at turnAtM (old behaviour)
   float leg2ExpM = 36.0f;     // open sea length (log_027: 36 m). End wall accepted after 85 % (v10; real ones: 37.8-49 m of 36 expected) of it
@@ -181,6 +210,7 @@ public:
   float seaTrimDeg = 0.0f;    // optional fixed heading trim (logs: no constant pull, mean -0.9 +- 2.5 deg) - leave 0
   bool useEndBoard = true;   // v10.3: end-board correction on (campus_10.3 request: if it goes wide it corrects with the board)
   float l4KeepM = 2.1f;       // v12: leg-4 walkway: left objects (benches, planter, building base) kept at this distance (c102_3 reached I at 1.8-2.3 m; campus_11 ran at 1.5-1.8 m on the cobbles)
+  float rampLeftM = 3.0f, rampGain = 8.0f, rampMaxDeg = 10.0f, rampFromM = 18.0f, rampToM = 28.0f;   // [XB4 ramp hold] left edge 3.0 m (mis_002), 8 deg/m, max 10
   float ebTarget = 0.9f;      // m right of the rover at the end (board distance in the 6 good runs 0.7-1.3, median 1.2; rover 7 1.57, campus_9 1.74 = wide)
   float pillarPastM = 0.40f;   // v5c: turn this far past the pillar (was 0.60): crossing ~0.2-0.3 m closer to the pillar line
   float pillarSideM = 0.60f;
@@ -190,7 +220,14 @@ public:
   // refines it to the exact v8 timing (pillarPastM) when it agrees with the structure within 0.8 m.
   float structPastM = 0.60f;
   // v9 leg 4 (log8: at 0.22 the rover stood at the cobble -> interlock edge for 60 s; only CLIMB moved it)
-  float l4Speed = 0.30f;      // forward power on leg 4 (interlock + ramp)
+  float l4Speed = 0.35f;      // [XB4 speed] forward power on leg 4 (interlock + ramp), was 0.30
+  float slowFromM = 1.6f;     // [XB4 smooth] start slowing down when something is this close ahead (slowfrom)
+  float slowMinK = 0.55f;     // [XB4 smooth] speed factor at the 0.6 m hold distance (slowmin)
+  float slopeDeadDeg = 2.5f;  // [XB4 speed] slope below this (deg, against the last 30 s) = flat, no change (sdead)
+  bool slopeAll = false;      // [XB4 speed] sall=1: also on legs 1-3. Off: log mis_001 showed IMU pitch drift on the Open Sea (0 -> -14 deg, no real slope);
+                              //   the real slopes of the route (ramp to Block I) are on leg 4
+  float slopeGain = 0.03f;    // [XB4 speed] speed change per degree of slope beyond slopeDeadDeg (sgain)
+  float slopeMax = 0.10f;     // [XB4 speed] at most this much more (uphill) or less (downhill) (smax)
   float climbPow = 0.40f;     // edge assist push
   float speedAdj = 0.0f;      // page "slower / faster" (+-), added to the forward speed of every leg (not turns)
 
@@ -399,7 +436,15 @@ private:
     const bool protectedPhase = _rhOn || _pmOn || _a1Ph || _hpPh || _parkPh || _kRevPh || _gSlow ||
                                 (_st == L4_FOLLOW && (_l4Ph == 20 || (_l4Look && _l4Ph < 4)));
     const float autoBoost = straight && !protectedPhase ? _boost : 0.0f;
+#if V26_PITCH_SPEED
+    // [XB4 speed] slope: nose up beyond slopeDeadDeg -> + slopeGain per degree, nose down -> - the same (max slopeMax each way).
+    // Not in the protected leg-4 phases (pole, park, look mode) and not while the safety guard already slows the rover (> 12 deg).
+    const float up = _pUp, ex = fabsf(up) - slopeDeadDeg;
+    const float slope = (straight && !protectedPhase && !_sfSlow && ex > 0 && (_leg == 4 || slopeAll)) ? (up > 0 ? 1.0f : -1.0f) * fminf(slopeMax, slopeGain * ex) : 0.0f;
+    const float v = (_gSlow ? fminf(b, l4LookSpeed) : b) + speedAdj + autoBoost + slope; return v < 0.12f ? 0.12f : (v > 0.45f ? 0.45f : v);
+#else
     const float v = (_gSlow ? fminf(b, l4LookSpeed) : b) + speedAdj + autoBoost; return v < 0.12f ? 0.12f : (v > 0.45f ? 0.45f : v);
+#endif
   }
   void _startLeg2(const Sensors& s);
   void _startLeg3(const Sensors& s);
@@ -432,6 +477,10 @@ private:
   // [v19_T] three-tap start (TapStart.h, run by the sketch): the SAME request as the phone START (no EV_TIMER)
   void tapStartRequest() { if (_log) { if (!_log->active()) _log->start(); _log->event(MissionLog::EV_TAP_START); } _cmd = 1; }
   float tapG = 6.0f, tapThr = 2.0f;                     // [v19_T] /mis/set?tapg= tap threshold m/s^2
+  float tapStopG = 9.0f;                                // [XB4 Fix 14] double-tap STOP threshold m/s^2 while driving (/mis/set?tsg= or page, 0 = off) [14b] 15 -> 10 [14c] 9 (taps on the box lid 10-13 in mis_001)
+  float tapStopPk = 0, tapStopMax = 0;                  // [XB4 Fix 14b] last knock peak / highest IMU shake of the last 3 s (shown on /mission)
+  void tapStopRequest() { _tapStop = true; tapCancel = true; _cmd = 8; }   // [XB4 Fix 14] = the BRAKE button (8 = C_STOP in the .cpp)
+  volatile bool _tapStop = false;                       // [XB4 Fix 14] the next STOP came from the double tap (message only)
   volatile bool tapCancel = false;       // [v19_T] STOP or /mis/tapoff (page Cancel); the sketch clears it
   float tapPk = 0;                       // [v20_A11] peak of the last spike (status JSON tap[4])
   uint8_t tapPh = 0, tapN = 0, tapLeft = 0;   // [v19_T] for the status JSON: phase 0 off/1 listen/2 countdown, taps, s left
@@ -592,6 +641,7 @@ private:
   // v10.3 START POSE (tools/sim_start_pose.py): placed anywhere / facing anywhere -> find the B wall, face away from it, then the pillar
   bool _apPlaced = false, _apPlaced0 = false; uint8_t _apOrient = 0, _apWn = 0; float _apBear[8], _apWd[8], _apYMin = -1.0f; bool _apWok[8];
   bool _wallLine(const Sensors& s, float& bearing, float& dist, uint16_t maxCm = 400) const;   // [v14] maxCm (start orient 2nd search: 600)
+  bool _wallLineCm(const uint16_t* cm, float& bearing, float& dist, uint16_t maxCm, uint8_t minPts, float minLen, float maxRms, int* diag) const;   // [XB4 start fix] same fit on a given scan; diag = {points, best line points, length cm, rms mm}
   // v10.3 mission-start orient (campus_10.3 start photos): placed anywhere / facing any way at the B facade -> find the wall, turn so it is on the LEFT, then start
   float _apSide = 0;   // [v16.1] sum of the post-T1 sign moves (m, + = right)
   float _t1At = -1, _t1Skip = -1; uint8_t _t1Back = 0, _t1WrongN = 0; uint32_t _t1WrongMs = 0;   // [v14.1] T1 recovery
@@ -607,6 +657,9 @@ private:
 #define SO_WALL6 1         // [v20 A4] the start / orient wall search reaches 6 m in EVERY round (longest-wall rule kept); 0 = v19 (4 m, 6 m fallback)
 #endif
   bool _soOn = false; uint8_t _soN = 0, _soRound = 0; float _soBear[8], _soDist[8]; bool _soOk[8]; uint32_t _soMs = 0, _soT0 = 0;
+  uint8_t _soLostN = 0; uint32_t _soProgMs = 0; float _soProgYaw = 0;   // [XB4 start fix]
+  uint16_t _soScan[8][Sensors::kLidarPoints]; int _soDiag[4] = {0, 0, 0, 0}; float _soWallD = 0, _soWallAng = 0, _soMergedD = -1;   // [XB4 start fix] the 8 scans of one look, for the merged-scan search
+  float _pFast = 0, _pBase = 0, _pUp = 0; bool _pInit = false;   // [XB4 speed] pitch 0.5 s / 30 s filters, slope = fast - base
   void _startOrient(const Sensors& s, uint32_t now);
   void _beginStartPose(const Sensors& s, bool placed);
   void _apAddScan(const Sensors& s);
@@ -695,6 +748,24 @@ private:
  private:
   uint8_t _gBits = 0, _gFaceN = 0, _kRevPh = 0, _kRevN = 0; bool _gSlow = false, _gHeld = false; float _gHeldD = 0; uint32_t _kRevMs = 0; float _kRevD = 0;
   bool _kRev(const Sensors& s, uint32_t now, float yaw, float& l, float& r);   // reverse arc piece if the K turn understeers
+  void _kStepInit(uint32_t now);                                                // [XB4 K step]
+  void _kStep(const Sensors& s, uint32_t now, float yaw, float& l, float& r);  // [XB4 K step] phase 30: stand, look, 30 deg right
+  bool _kStepSee(const Sensors& s, float yaw, float& dir, bool& face, float& perp) const;   // [XB4 K step] K wall on the left / K face ahead
+  uint8_t _kStepN = 0, _kSeenN = 0; uint32_t _kLookMs = 0, _kScanMs = 0; float _kSeenDir = 0, _kHd = 0, _kD0 = -1; bool _kSeenFace = false;
+  bool _kStepFound(const Sensors& s, uint32_t now, float yaw);                  // [XB4 K step] K confirmed -> phase 23
+  void _kStepNext(const Sensors& s, uint32_t now, float yaw);                   // [XB4 K step] next 30 deg step
+  uint8_t kStepMax = 1;       // [XB4 K step] ONE turn, then straight on until K
+  // [XB4 taught route] taught by hand 15.12. (log mis_006, manual drive I pole -> H with 7 marks): at the pole turn right 57 deg,
+  // straight 10.7 m, at the K corner turn right to 95 deg off the I corridor, then along K (K 1.85-2.4 m on the left, two markers
+  // ~1.3 m on the right) to the H wall (1.4 m ahead at the last mark) -> H park
+  float kStepDeg = 57.0f;     // [XB4 taught route] first turn at the pole, right of the I corridor (mis_006: -56.8 deg mean on the straight)
+  float kLegM = 10.7f;        // [XB4 taught route] the straight after the first turn (counted m, mis_006 MARK3)
+  float kFinalDeg = 95.0f;    // [XB4 taught route] the K stretch, right of the I corridor (mis_006: -95.2 deg mean, MARK4-MARK7)
+  float kNearM = 3.0f;        // [XB4 taught route] K this close (m) ends the straight early (mis_006 MARK3: K corner 2.45 m front-left)
+  float kBandLo = 1.8f, kBandHi = 2.4f;   // [XB4 taught route] K on the left at 1.8-2.4 m (mis_006: 1.85-2.4 m)
+  bool _kTaught = false; uint8_t _kMarkN = 0, _kMarkSeen = 0; float _kMarkAt = -9;   // [XB4 taught route] on the K stretch; right markers counted
+  float kStepDriveM = 4.0f;   // [XB4 K step] driven on each step's heading before the next step (only with kStepMax > 1)
+  float kStraightM = 15.0f;   // [XB4 K step] after the last step: straight on at most this far looking for K, then the old K search
   // [v20_A2] H WALL PARK (no H pole): while following K (phase 23) H = a long line ahead (>= 2.5 m, rms < 0.07) at 90 +- 20 deg
   // to kDir. Stop ~2.75 m before it, forward arc right (swept-body check), 0.6 s rest, reverse arc until the rear faces H
   // (H normal +-5, corrected with the rear-sector H line, extra pair if > 5 off), 0.6 s rest, straight back with heading hold.
@@ -705,7 +776,9 @@ private:
 #else
   static constexpr bool v20HPark = true;   // [v21_C9] flash: never set in the firmware
 #endif
-  float hpStopM = 2.75f, hpRearM = 1.0f, hpFwdDeg = 165.0f, hpLidOff = 0.20f;   // stop before H, rear gap, forward arc, LiDAR -> rear
+  float hpStopM = 2.75f, hpRearM = (V26_PARK_LIDAR ? 0.50f : 1.0f), hpFwdDeg = 165.0f, hpLidOff = 0.20f;   // stop before H, rear gap ([XB4 park] 0.50 m, was 1.0), forward arc, LiDAR -> rear
+  float hpKStartM = 5.2f, hpKParkM = 4.3f, hpKSideMaxM = 2.5f;   // [XB4 park] K-turn: start before H, rover centre from K (manual park mis_001_2), max straight
+  float hpLeadM = 0.10f;      // [XB4 park] stop this much before the rear gap: the rover rolls ~0.1 m while it ramps down (0.22 -> 0 at 0.30/s) + one 0.25 s scan
   // 0 = drive on, 1 = only one sensor agrees (creep), 2 = both agree (park), 3 = ultrasound only and its median < rearM - 0.2
   // with no LiDAR H line (not H: wait). us: last 3 rear ultrasound readings (cm)
   static uint8_t hpDecide(bool lidOk, float lidGap, const int16_t* us, float rearM) {
@@ -722,6 +795,7 @@ private:
  private:
   uint8_t _hpPh = 0, _hpN = 0, _hpPairs = 0, _hpUsI = 0; int16_t _hpUs[3] = {300, 300, 300}; float _hpTD = -1.0f, _hpFwdTgt = 0;
   float _hpAway = 0, _hpAway0 = 0, _hpD0 = 0, _hpCreep0 = -1.0f, _hpGap = 9.9f, _hpProgGap = 9.9f; int16_t _hpProgUs = 300;
+  float _hpF0 = 0, _hpK0 = -1, _hpRf = 2.2f, _hpSide = 0, _hpSideHd = 0, _hpBoost = 0, _hpStallYaw = 0; uint32_t _hpStallMs = 0; bool _hpFirst = false, _rHoldSeen = false; float _a1KeepAdd = 0, _a1RollBase = 0; uint32_t _a1BumpMs = 0; bool _a1RollInit = false; float _sideLat = 0; uint32_t _sideMs = 0;   // [XB4 park / ramp]
   bool _hpLid = false, _hpMotionOk = false, _hpOdoGate = false; uint32_t _hpMs = 0, _hpScanMs = 0, _hpWaitMs = 0, _hpProgMs = 0;
   bool _hpDetect(const Sensors& s, float kDir, float& lineDir, float& d) const;
   bool _hpRearLine(const Sensors& s, float& err, float& gap) const;
@@ -753,6 +827,7 @@ private:
   bool a1LineEnd = true;      // [v20_A1] reject a post on the continuation of a long line (railing/wall end), <= 2.5 m past its end
   bool a1TwoPos = true;       // [v20_A1 round 3] confirmation needs hits from 2 rover places >= 0.3 m apart (campus17 541.5 s single-scan hit)
   bool a1Row = true;          // [v20_A1] reject rows of >= 3 collinear posts (campus17 replay: railing posts 0.85 m apart, I facade pillars)
+  float a1WallKeepM = 1.35f, a1BumpVib = 6.0f, a1BumpRoll = 3.0f;   // [XB4 pole keep] I wall distance in the approach (held 1.34-1.47 m before the pole); IMU jolt: peak m/s2, roll step deg
   float a1StopM = 1.2f, a1AcceptM = 4.0f, a1PmClrM = 0.7f;   // stop range; accept range; pole/bin clearance planned in _pmStep (0.9 tried in round 2: blocked at the I wall, worse)
   float _a1HostV = -99.0f;    // host replay only: logged mean wheel command (> -9 = used by the A1 odometry instead of _outV)
   bool _a1Force = false;      // host replay only: scene gate forced open (legs 1-3 false-hit test)
@@ -760,6 +835,7 @@ private:
   struct A1Trk { float x, y, x0, y0, w, rx, ry; bool mv; uint32_t t0, tl; uint8_t n; uint32_t hit[6]; };
   A1Trk _a1T[4]; uint8_t _a1Tn = 0;
   bool _a1Scene = false, _a1Conf = false, _a1Used = false, _a1Person = false, _a1UsOk = false; uint8_t _a1Ph = 0, _a1Rev = 0, _a1RailN = 0; bool _a1CreepDone = false, _a1RevStr = false; float _a1CX = 0, _a1CY = 0, _a1CH = 0;
+  bool _bCorrOk = false;                                          // [XB4 17.12.] _bCorr really measured this run
   float _a1X = 0, _a1Y = 0, _a1PX = 0, _a1PY = 0, _a1Corr = 0, _a1RevD = 0, _a1StopR = 0;
   float _a1ProgR = 9.9f, _a1ProgYaw = 0, _a1RawR = 9.9f, _a1RawB = 0; uint32_t _a1ScanMs = 0, _a1Ms = 0, _a1RampMs = 0, _a1WaitMs = 0, _a1ProgMs = 0, _a1RawMs = 0;
   bool _a1MotionOk = false, _a1OdoGate = false;

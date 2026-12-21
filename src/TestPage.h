@@ -1,3 +1,9 @@
+// =====================================================================================================================
+// TeamXB4 CHANGES (kit 04)
+//   Fix 14b (19 Dec) MISSION SETTINGS: "Double-tap STOP threshold" field + line with threshold, last knock, highest shake (3 s).
+//   Fix 4 (12 Dec)  CSV download: each log row has "CSV" (converted in the phone, all columns incl. LiDAR) and ".bin" buttons.
+//                   Field tested in Test 9 (CSV matches the box log). Full fix list: top of RouteMission.cpp.
+// =====================================================================================================================
 #pragma once
 // TeamXB4 dashboard - http://192.168.(10+BOX).1/mission  (race page stays at "/").
 // Design = Team B4 MissionWeb.h (WAVE ROVER dashboard), data = mission v25:
@@ -201,6 +207,7 @@ canvas{display:block;margin:0 auto;max-width:100%}
 <label>Leg 4 speed (0.15 - 0.40) <input type="number" id="sL4" step="0.01" min="0.15" max="0.40"></label>
 <label>Open Sea expected length (m) <input type="number" id="sL2" step="0.5" min="5" max="80"></label>
 <label>T1 turn by itself (off = it asks) <input type="checkbox" id="sAuto" style="width:24px;height:24px"></label>
+<label>Double-tap STOP threshold m/s&sup2; (0 = off) <input type="number" id="sTsg" step="0.5" min="0" max="40"></label>
 <button class="rb g" id="bSet">Apply settings</button><div class="sub" id="setNow"></div>
 </details>
 
@@ -213,7 +220,7 @@ canvas{display:block;margin:0 auto;max-width:100%}
 
 <details id="dRec">
 <summary>TEST DATA &amp; RECORDINGS</summary>
-<p class="note">Drive logs (mis_NNN.bin, 4 records/s). Convert on the laptop: python tools/decode_mission_log.py mis_001.bin</p>
+<p class="note">Drive logs (mis_NNN.bin, 4 records/s). CSV = converted in the phone, all columns incl. LiDAR. .bin = raw file.</p>
 <div class="sub" id="lgInfo">-</div>
 <div class="two"><button class="rb g" onclick="g('/log/start')">Start log</button><button class="rb" onclick="g('/log/stop')">Stop and save</button></div>
 <button class="rb" onclick="g('/log/mark')">Mark</button>
@@ -277,7 +284,7 @@ $('bStart').onclick=()=>{if(confirm('START MISSION from B?\nPut the rover near t
 $('bSea').onclick=()=>{if(confirm('Start Zone 2 (Open Sea) HERE?\nThe rover stands after the T1 turn (any heading); Zone 1 is skipped.'))cmd('l2here');};
 $('bBrake').onclick=()=>{cmd('stop');g('/tmr/off');};
 $('bSet').onclick=()=>{if(M&&!STAND.includes(M.st))return alert('BRAKE first');
- let q='auto='+($('sAuto').checked?1:0);[['speed','sSpeed'],['l4speed','sL4'],['l2','sL2']].forEach(([k,i])=>{if($(i).value!=='')q+='&'+k+'='+$(i).value;});g('/mis/set?'+q);};
+ let q='auto='+($('sAuto').checked?1:0);[['speed','sSpeed'],['l4speed','sL4'],['l2','sL2'],['tsg','sTsg']].forEach(([k,i])=>{if($(i).value!=='')q+='&'+k+'='+$(i).value;});g('/mis/set?'+q);};
 // ---- countdown (StartTimer: hm = Europe local HH:MM, in = seconds; now = phone clock as fallback)
 const now=()=>Math.floor(Date.now()/1000);
 $('cdArm').onclick=()=>{const t=$('cdIn').value;if(!t)return alert('Start time HH:MM');if(confirm('ACTIVATE the countdown for '+t+'?\nThe whole mission starts on its own at 0.'))g('/tmr/set?hm='+t+'&now='+now());};
@@ -312,6 +319,27 @@ function drawEnv(s){const cv=$('envCv'),c2=cv.getContext('2d'),W=cv.width,c=W/2,
  c2.fillStyle='#e9eef7';c2.fillRect(c-9,c-12,18,24);c2.fillStyle='#ffa53d';c2.beginPath();c2.moveTo(c,c-20);c2.lineTo(c-6,c-12);c2.lineTo(c+6,c-12);c2.fill();}
 function calGet(p){fetch('/cal'+p,{cache:'no-store'}).then(r=>r.json()).then(c=>{$('calInfo').textContent=(c.calibrated?'calibrated':'NOT calibrated (leg 1 learns it)')+' | trim '+c.trim+' | LiDAR angle '+c.crab+' deg | pitch0 '+c.pitch0+' | runs '+c.runs+(c.recal?' | recalibrate on next leg 1':'');}).catch(()=>{});}
 async function dl(n){try{const b=await (await fetch('/log/file?name='+n,{cache:'no-store'})).blob();const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=n;document.body.appendChild(a);a.click();a.remove();}catch(e){alert('download failed');}}
+// ---- TeamXB4: log -> CSV in the phone (same layout as tools/decode_mission_log.py; CASLOG v7, 270-byte records)
+const EVN={0:'NONE',1:'START',2:'PILLAR',3:'T1_ASK',4:'OP_TURN',5:'OP_ON1M',6:'MANUAL_ON',7:'MANUAL_OFF',8:'TURN_DONE',9:'LOOK',10:'ALIGN',11:'GO_L2',12:'CHECK_OK',13:'CHECK_FAIL',14:'HOLD',15:'HOLD_END',16:'END_WALL',17:'PAUSE',18:'RESUME',19:'MARK',20:'L2_MAX',21:'FAILSAFE',22:'RIGHT_OPEN',23:'WALL_LOST',24:'WALL_FOUND',25:'SNAP_OK',26:'SNAP_FAIL',27:'DONE',28:'TURN_STALL',29:'IMG',30:'L3_START',31:'WALL_END',32:'TURN_PILLAR',33:'AIM_DONE',34:'REALIGN',35:'BOARD_SEEN',36:'BOARD_LOCK',37:'END_BOARD',38:'T3_TURN',39:'L4_START',40:'FRONT_IS_WALL',41:'REF_REAR',42:'REF_FRONT',43:'REF_BOARD',44:'REF_ROW',45:'REF_BLD',46:'L4_WALL',47:'P_STOP',48:'P_PHONE',49:'P_ROVER',50:'P_TILT',51:'P_TURN',52:'P_BLOCKED',53:'P_DRIVE',54:'GHOST',55:'CLIMB',56:'RECORD',57:'LINK_WAIT',58:'RETRY',59:'STRUCT',60:'GAP_ANCHOR',61:'EDGE_PUSH',62:'BACKUP',63:'L4_OPEN',64:'RAILING',65:'RAMP',66:'AT_I',67:'SPEED',68:'RAMP_GAP',69:'GAP_WAIT',70:'ALIGN_START',71:'AVOID',72:'AVOID_END',73:'TIMER',74:'X_LEG',75:'X_POST',76:'IH',77:'IH_ABORT',78:'CURVE_PIECE',79:'SO_ROUND',80:'REST_REV',81:'US_BLOCK',82:'CORNER_STOP',83:'TURN_ASK',84:'TURN_SPEEDUP',85:'START_ESCAPE',86:'I_POLE',87:'PARKED',88:'TAP_START',100:'AR_START',101:'AR_RESUME',102:'AR_FAIL',103:'AR_TILT',104:'AR_AUTO'};
+function toCsv(buf){const v=new DataView(buf);const mg=String.fromCharCode(...new Uint8Array(buf,0,6));
+ if(mg!=='CASLOG')throw 'not a CASLOG file';const ver=v.getUint8(6),lp=v.getUint8(7),rs=v.getUint16(8,true),per=v.getUint16(10,true),st0=v.getUint32(12,true);
+ if(ver!==7||rs!==270||lp!==90)throw 'log version '+ver+' / '+rs+' B - only v7 / 270 B';
+ const H=['t_s','ms','lat','lon','hdop','sats','gps_fix','imu_ok','lidar_ok','manual','hold','slope','yaw_deg','pitch_deg','roll_deg','state','leg','event','event_name','pillars',
+  'cmd_l','cmd_r','out_l','out_r','rtt_ms','battery_v','us_front','us_left','us_right','us_back','us_front_angled','tgt_deg','err_deg','crab_deg','wall_d_m','wall_ang_deg','dist_m','front_m',
+  'loop_max_ms','ds_status','trim','corr','yaw_rate_dps','crab_est','boost','drive_s','vib_peak','vib_rms','spike_peak','spike_w_ms','spike_age_ms'];
+ for(let i=0;i<90;i++)H.push('lidar_'+i*4);const L=[H.join(',')],n=Math.floor((buf.byteLength-16)/270);
+ for(let k=0;k<n;k++){let o=16+k*270;const u32=()=>{const x=v.getUint32(o,true);o+=4;return x},i32=()=>{const x=v.getInt32(o,true);o+=4;return x},
+  u16=()=>{const x=v.getUint16(o,true);o+=2;return x},i16=()=>{const x=v.getInt16(o,true);o+=2;return x},u8=()=>v.getUint8(o++),i8=()=>v.getInt8(o++);
+  const ms=u32(),lat=i32(),lon=i32(),hd=u16(),sat=u8(),fl=u8(),yaw=i16(),pit=i16(),rol=i16(),st=u8(),leg=u8(),ev=u8(),pil=u8(),cl=i8(),cr=i8(),ol=i8(),orr=i8(),rtt=u8(),bat=u16();
+  const us=[u16(),u16(),u16(),u16(),u16()],ld=[];for(let i=0;i<90;i++)ld.push(u16());
+  const tgt=i16(),err=i16(),crab=i16(),wd=u16(),wa=i16(),di=u16(),fr=u16();u8();u8();i16();i16();u16();u16();
+  const lm=u8(),ds=u8(),tr=i16(),co=i16(),ra=i16(),ce=i16(),bo=i16(),dr=u16(),vp=u16(),vr=u16(),sp=u16(),sw=u8(),sa=u16();
+  L.push([((ms-st0)/1000).toFixed(3),ms,lat/1e7,lon/1e7,hd/100,sat,fl&1,fl>>1&1,fl>>2&1,fl>>4&1,fl>>5&1,fl>>6&1,yaw/100,pit/100,rol/100,st,leg,ev,EVN[ev]||'',pil,
+   cl/200,cr/200,ol/200,orr/200,rtt*10,bat/100,...us,tgt/100,err/100,crab/100,wd/100,wa/10,di/100,fr/100,lm*4,ds,tr/1000,co/1000,ra/100,ce/100,bo/1000,dr/10,vp/100,vr/100,sp/100,sw*10,sa*10,...ld].join(','));}
+ return L.join('\n');}
+async function dlCsv(n){try{const buf=await (await fetch('/log/file?name='+n,{cache:'no-store'})).arrayBuffer();const csv=toCsv(buf);
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download=n.replace(/\.bin$/,'.csv');document.body.appendChild(a);a.click();a.remove();}
+ catch(e){alert('CSV failed: '+e);}}
 
 function render(){if(!M)return;const st=M.st,S=M.set||{};
  $('link').textContent='Rover link '+(M.rover?'OK':'LOST')+(M.rover?' · '+fmt(M.batt,1)+' V':'');$('link').style.color=M.rover?'':'var(--red)';
@@ -353,8 +381,8 @@ function render(){if(!M)return;const st=M.st,S=M.set||{};
  let a='';if(st===1)a=btn('Turn right NOW (T1)','turn')+btn('T1 later +1 m','on1m');
  if(st===11||st===12)a=btn('Resume ('+M.prev+')','resume','g')+btn('Finish (save log)','finish');$('acts').innerHTML=a;
  // settings
- if(!seeded&&S.speed!=null){seeded=true;$('sSpeed').value=S.speed;$('sL4').value=S.l4speed;$('sL2').value=S.l2;$('sAuto').checked=!!S.auto;}
- $('setNow').textContent='active: speed '+S.speed+', leg 4 speed '+S.l4speed+', Open Sea '+S.l2+' m, T1 '+(S.auto?'by itself':'asks');
+ if(!seeded&&S.speed!=null){seeded=true;$('sSpeed').value=S.speed;$('sL4').value=S.l4speed;$('sL2').value=S.l2;$('sAuto').checked=!!S.auto;$('sTsg').value=S.tsg;}
+ $('setNow').textContent='active: speed '+S.speed+', leg 4 speed '+S.l4speed+', Open Sea '+S.l2+' m, T1 '+(S.auto?'by itself':'asks')+' | double-tap stop: threshold '+S.tsg+', last knock '+S.tsk+', highest shake (3 s) '+S.tsmax+' m/s\u00b2';
  // sensors / logs
  if(V&&$('dSen').open){drawEnv(V);const L=V.lidar||{},I=V.imu||{},P=V.gps||{},u=V.us||[],n=['Front','Left','Right','Back','Front 45°'];
   $('lidInfo').textContent=L.ok?('LiDAR '+L.pps+' packets/s, checksum errors '+L.crc+' %'):'LiDAR: no data';
@@ -362,7 +390,7 @@ function render(){if(!M)return;const st=M.st,S=M.set||{};
    '<tr><td>Roll / pitch / yaw</td><td>'+I.roll+'° / '+I.pitch+'° / '+I.yaw+'°</td></tr><tr><td>IMU cal sys/gyr/acc/mag</td><td>'+(I.cal||[]).join(' / ')+'</td></tr>'+
    '<tr><td>GPS</td><td>'+(P.fix?'fix':'no fix')+', '+P.sats+' sat'+(P.fix?', '+P.lat+', '+P.lon:'')+'</td></tr><tr><td>Free memory</td><td>'+(X?X.heap+' kB':'-')+'</td></tr>';}
  if(G){$('lgInfo').textContent=(G.active?'recording '+G.file+', '+G.recs+' records ('+Math.round(G.recs/4)+' s)':'not recording')+' | '+G.usedKB+'/'+G.totalKB+' kB'+(G.err?' | '+G.err:'');
-  let t='';G.files.forEach(f=>{t+='<tr><td>'+f[0]+'</td><td>'+f[1]+' kB</td><td>'+((G.active&&f[0]==G.file)?'(recording)':"<button class='small' onclick=\"dl('"+f[0]+"')\">download</button>")+'</td></tr>';});$('files').innerHTML=t||'<tr><td class="sub">No logs yet.</td></tr>';}
+  let t='';G.files.forEach(f=>{t+='<tr><td>'+f[0]+'</td><td>'+f[1]+' kB</td><td>'+((G.active&&f[0]==G.file)?'(recording)':"<button class='small' onclick=\"dlCsv('"+f[0]+"')\">CSV</button> <button class='small' onclick=\"dl('"+f[0]+"')\">.bin</button>")+'</td></tr>';});$('files').innerHTML=t||'<tr><td class="sub">No logs yet.</td></tr>';}
  renderCd();renderLog();}
 
 // one round of requests at a time; the next starts 500 ms after the last answer

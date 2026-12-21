@@ -63,12 +63,15 @@ public:
   float vSoft = 0.30f;    // normal slow-down / stop, per second
   float vHard = 0.80f;    // emergency slow-down, per second (still a ramp)
   float wUp = V236_SHAPER ? 0.35f : 0.80f;      // turn rise per second
-  float wDown = 1.00f;    // turn fall per second
+#ifndef GD_SMOOTH
+#define GD_SMOOTH 1     // [XB4 smooth] turns end and start more gently: turn fall 1.0 -> 0.6 /s, per-wheel ramps 1.0 -> 0.7 /s (emergency x2 as before)
+#endif
+  float wDown = GD_SMOOTH ? 0.60f : 1.00f;    // turn fall per second (was 1.00: the rover straightened with a jerk while still rolling)
 #ifndef GD_WHEEL_UP
 #define GD_WHEEL_UP 2.5f   // [v16.1] was 5.0 (0 -> 0.5 in 0.2 s instead of 0.1 s): max step 0.11 -> 0.07 per tick, T1-T3 unchanged in the sim
 #endif
-  float wheelUp = V236_SHAPER ? 1.0f : GD_WHEEL_UP;   // [Kethan] turn mode: one wheel rises per second (0 -> 0.5 in 0.1 s = Kethan's step to full power)
-  float wheelDown = 1.0f; // turn mode: one wheel falls per second
+  float wheelUp = V236_SHAPER ? (GD_SMOOTH ? 0.7f : 1.0f) : GD_WHEEL_UP;   // [Kethan] turn mode: one wheel rises per second [XB4 smooth] 0.7 (0 -> 0.5 in 0.7 s)
+  float wheelDown = GD_SMOOTH ? 0.7f : 1.0f; // turn mode: one wheel falls per second [XB4 smooth] was 1.0
 
 #ifndef GD_NEG_EPS
 #define GD_NEG_EPS 0.05f
